@@ -7,14 +7,16 @@ then one test pass. Training Time = epoch_wall * 20. Peak GPU is
 max_memory_allocated. Inference is the test pass only.
 
 Uses Chinese-RoBERTa-wwm-ext for all four, matching Ding et al. (ZS-CSD).
-Architectures follow the papers at parameter/compute scale; this run is for
-efficiency, not Table-1 F1.
+Default batch size 16 is the ZS-CSD paper setting for every PLM baseline
+(Ding et al., ACL 2025 Findings, §5.2). Sequence cap is BERT's 512:
+Branch-BERT concatenates the branch and truncates at 512 (Li et al.);
+GLAN concatenates the conversation; SITPCL encodes each utterance-target
+pair so the whole dialogue is not packed into one 512 window. Padding is
+dynamic (pad to the longest item in the batch, not to 512).
 
-    python3.9 scripts/measure_baseline_efficiency.py --model roberta
-    python3.9 scripts/measure_baseline_efficiency.py --model branch_bert
-    python3.9 scripts/measure_baseline_efficiency.py --model glan
-    python3.9 scripts/measure_baseline_efficiency.py --model sitpcl
-    python3.9 scripts/measure_baseline_efficiency.py --model all
+This run is for efficiency, not Table-1 F1.
+
+    python3.9 scripts/measure_baseline_efficiency.py --model all --cuda-index 0
 """
 from __future__ import annotations
 
@@ -30,6 +32,46 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+
+def _ensure_torch_distributed_tensor():
+    """transformers>=4.49 imports torch.distributed.tensor (PyTorch 2.5+).
+
+    Do not upgrade torch on this server. Alias the 2.1–2.4 private module, or
+    install a dummy so BertModel can load on a single GPU.
+    """
+    try:
+        import torch.distributed.tensor  # noqa: F401
+        return
+    except Exception:
+        pass
+    import sys
+    import types
+
+    try:
+        import torch.distributed._tensor as _dt
+
+        sys.modules["torch.distributed.tensor"] = _dt
+        return
+    except Exception:
+        pass
+    dummy = types.ModuleType("torch.distributed.tensor")
+
+    class _Place:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    dummy.DTensor = type("DTensor", (), {})
+    dummy.DeviceMesh = type("DeviceMesh", (), {})
+    dummy.Replicate = _Place
+    dummy.Shard = _Place
+    dummy.Partial = _Place
+    dummy.distribute_tensor = lambda *a, **k: a[0] if a else None
+    dummy.distribute_module = lambda *a, **k: a[0] if a else None
+    sys.modules["torch.distributed.tensor"] = dummy
+
+
+_ensure_torch_distributed_tensor()
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRAIN = "/home/chenjiayi/data/csd/raw_with_all_labels_v3/raw_with_global_ids/train_data.json"
 DEFAULT_DEV = "/home/chenjiayi/data/csd/raw_with_all_labels_v3/raw_with_global_ids/dev_data.json"
@@ -39,6 +81,19 @@ BERT_CANDIDATES = (
     "/home/chenjiayi/models/hfl-chinese-roberta-wwm-ext",
     "hfl/chinese-roberta-wwm-ext",
 )
+PAPER_BATCH_SIZE = 16
+PAPER_MAX_LENGTH = {
+    "roberta": 512,
+    "branch_bert": 512,
+    "glan": 512,
+    "sitpcl": 512,
+}
+
+
+def paper_max_length(name: str, override: int) -> int:
+    if override and override > 0:
+        return int(override)
+    return PAPER_MAX_LENGTH[name]
 
 
 def load_docs(path: str) -> List[Dict[str, Any]]:
@@ -249,12 +304,8 @@ def make_collate(name, tok, max_len, device):
         return tok(texts, texts_pair, **kwargs)
 
     def collate_pair(batch):
-        last = [b["sentences"][-1] for b in batch]
-        if name == "roberta":
-            enc = _enc(last, [b["target"] for b in batch])
-        else:
-            joined = ["[SEP]".join(b["sentences"]) for b in batch]
-            enc = _enc(joined, [b["target"] for b in batch])
+        joined = ["[SEP]".join(b["sentences"]) for b in batch]
+        enc = _enc(joined, [b["target"] for b in batch])
         labels = torch.tensor([b["label"] for b in batch], dtype=torch.long)
         return {
             "input_ids": enc["input_ids"].to(device),
@@ -341,16 +392,25 @@ def run_split(model, loader, train, device):
 
 def resolve_bert(path: str) -> str:
     if path:
-        local = Path(path)
+        local = Path(path).expanduser()
         if local.is_dir() and (
             (local / "config.json").is_file() or (local / "tokenizer_config.json").is_file()
         ):
             return str(local)
+        # Hugging Face hub id, e.g. hfl/chinese-roberta-wwm-ext
+        posix = path.replace("\\", "/")
+        if "/" in posix and not posix.startswith("/") and not local.exists():
+            return path
         raise SystemExit(
             "bert-dir is not a local model folder: %s\n"
-            "ls the directory, or download with:\n"
-            "  HF_ENDPOINT=https://hf-mirror.com huggingface-cli download hfl/chinese-roberta-wwm-ext --local-dir %s"
-            % (path, path)
+            "This machine has no chinese-roberta-wwm-ext under ~/models.\n"
+            "Use the hub id (needs HF_ENDPOINT=https://hf-mirror.com):\n"
+            "  python3.9 scripts/measure_baseline_efficiency.py --model all "
+            "--bert-dir hfl/chinese-roberta-wwm-ext --cuda-index 0\n"
+            "Or download:\n"
+            "  HF_ENDPOINT=https://hf-mirror.com huggingface-cli download "
+            "hfl/chinese-roberta-wwm-ext --local-dir /home/chenjiayi/models/chinese-roberta-wwm-ext"
+            % path
         )
     for c in BERT_CANDIDATES:
         local = Path(c)
@@ -362,7 +422,12 @@ def resolve_bert(path: str) -> str:
 def measure_one(name, args, device, tok, bert_name):
     from transformers import AutoModel
 
-    print("=== %s ===" % name, flush=True)
+    max_len = paper_max_length(name, args.max_length)
+    bs = args.batch_size
+    print(
+        "=== %s === batch_size=%d max_length=%d padding=dynamic" % (name, bs, max_len),
+        flush=True,
+    )
     bert = AutoModel.from_pretrained(bert_name)
     hidden = int(bert.config.hidden_size)
     if name == "roberta":
@@ -376,11 +441,10 @@ def measure_one(name, args, device, tok, bert_name):
     model.to(device)
     total, trainable = count_params(model)
     model._opt = torch.optim.AdamW(model.parameters(), lr=1e-5, weight_decay=1e-6)
-    collate = make_collate(name, tok, args.max_length, device)
+    collate = make_collate(name, tok, max_len, device)
     train_docs = load_docs(args.train)
     dev_docs = load_docs(args.dev)
     test_docs = load_docs(args.test)
-    bs = args.batch_size
     train_loader = DataLoader(DocDS(train_docs), batch_size=bs, shuffle=True, collate_fn=collate)
     dev_loader = DataLoader(DocDS(dev_docs), batch_size=bs, shuffle=False, collate_fn=collate)
     test_loader = DataLoader(DocDS(test_docs), batch_size=bs, shuffle=False, collate_fn=collate)
@@ -418,19 +482,20 @@ def measure_one(name, args, device, tok, bert_name):
         "infer_test_sec": round(infer_sec, 2),
         "infer_ms_per_ex": round(1000.0 * infer_sec / max(1, n_test), 2),
         "device": str(device),
+        "batch_size": bs,
+        "max_length": max_len,
     }
     print(json.dumps(row, ensure_ascii=False), flush=True)
     print(
-        "TABLE | %s | Total: %.2fM | Trainable: %.2fM | Time: %.1f min | Peak GPU: %s | Infer: %.2fs (%.2f ms/ex, n=%d)"
+        "TABLE | %s | Trainable: %.2fM | Time: %.1f min | Peak GPU: %s | Infer: %.2f ms/ex | bs=%d L=%d"
         % (
             name,
-            row["total_params_m"],
             row["trainable_params_m"],
             row["training_time_min"],
             ("%.1f MB" % peak) if peak is not None else "n/a",
-            infer_sec,
             row["infer_ms_per_ex"],
-            n_test,
+            bs,
+            max_len,
         ),
         flush=True,
     )
@@ -447,8 +512,13 @@ def main():
     p.add_argument("--dev", default=DEFAULT_DEV)
     p.add_argument("--test", default=DEFAULT_TEST)
     p.add_argument("--bert-dir", default="")
-    p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--max-length", type=int, default=128)
+    p.add_argument("--batch-size", type=int, default=PAPER_BATCH_SIZE)
+    p.add_argument(
+        "--max-length",
+        type=int,
+        default=0,
+        help="0 = paper cap per model (512). Positive value overrides all models.",
+    )
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--cuda-index", type=int, default=0)
     p.add_argument("--seed", type=int, default=1234)
@@ -462,9 +532,30 @@ def main():
         from transformers import AutoTokenizer
     except ImportError:
         raise SystemExit("need transformers: pip install transformers")
+    except RuntimeError as e:
+        raise SystemExit(
+            "transformers is too new for this torch (%s): %s\n"
+            "Do NOT upgrade torch. Use a venv that keeps GPU torch:\n"
+            "  python3.9 -m venv --system-site-packages $HOME/venvs/baseline-eff\n"
+            "  source $HOME/venvs/baseline-eff/bin/activate\n"
+            "  python -m pip install 'transformers==4.46.3'\n"
+            "  export HF_ENDPOINT=https://hf-mirror.com\n"
+            "  python scripts/measure_baseline_efficiency.py --model all "
+            "--bert-dir hfl/chinese-roberta-wwm-ext --cuda-index 0\n"
+            % (torch.__version__, e)
+        )
 
     bert_name = resolve_bert(args.bert_dir)
-    print("bert_dir=%s device=%s" % (bert_name, device), flush=True)
+    print(
+        "bert_dir=%s device=%s batch_size=%d max_length=%s"
+        % (
+            bert_name,
+            device,
+            args.batch_size,
+            args.max_length if args.max_length > 0 else "paper/512",
+        ),
+        flush=True,
+    )
     tok = AutoTokenizer.from_pretrained(bert_name)
     names = ["roberta", "branch_bert", "glan", "sitpcl"] if args.model == "all" else [args.model]
     rows = []
