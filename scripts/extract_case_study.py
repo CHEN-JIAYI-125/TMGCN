@@ -45,6 +45,20 @@ SEM_NAMES = ("background", "favor", "against")
 LABEL_NAMES = {0: "favor", 1: "against", 2: "neutral", -100: "ignore"}
 OUT_DIR = ROOT / "results" / "case_study_analysis"
 
+# Short paper windows are chosen from ALL test docs. Default: first 5
+# utterances (4 if the doc has only 4). Official CSD still scores the
+# full-doc last sentence; case-study gold/pred here are the prefix-final
+# utterance, because every utterance has a stance label.
+SHORT_WINDOW = 5
+SHORT_MIN = 4
+SHORT_MAX = 6
+SHORT_ROLES = (
+    (1, "cross_speaker", "Cross-speaker thread"),
+    (2, "speaker_history", "Speaker history"),
+    (3, "long_range_reply", "Long-range reply"),
+    (4, "implicit_stance", "Implicit stance"),
+)
+
 PROVIDED_TARGET = "Negative Perceptions of Public-Sector Employment"
 PROVIDED_KEYS = (
     "Public-sector jobs offer good benefits",
@@ -199,6 +213,296 @@ def reply_topk(
     return out
 
 
+def slice_record(rec: Dict[str, Any], end: int) -> Dict[str, Any]:
+    """Keep utterances [0, end). Identity / labels / ids are not remapped."""
+    out = dict(rec)
+    for key in ("sentences", "speakers", "all_labels", "global_ids"):
+        out[key] = list(rec.get(key) or [])[:end]
+    return out
+
+
+def window_reply_focus(
+    turns: List[Dict[str, Any]],
+    reply_probs: Optional[torch.Tensor],
+) -> Dict[str, Any]:
+    """Soft Reply inside the shown window only. Not temporal adjacency."""
+    empty = {
+        "argmax_src_turn": None,
+        "argmax_src_utterance_id": None,
+        "argmax_prob": 0.0,
+        "prev_turn": None,
+        "prev_prob": 0.0,
+        "span": 0,
+        "long_range": False,
+        "root_prob": 0.0,
+        "in_window_hist": [],
+    }
+    if not turns or reply_probs is None:
+        return empty
+    dst = turns[-1]
+    dn = int(dst["node_index"])
+    if dn < 0 or dn >= int(reply_probs.size(0)):
+        return empty
+    row = reply_probs[dn]
+    hist: List[Tuple[int, float, int]] = []
+    for src in turns[:-1]:
+        sn = int(src["node_index"])
+        col = sn + 1
+        if sn < 0 or col >= int(row.numel()):
+            continue
+        hist.append((int(src["turn"]), _f(row[col]), int(src["utterance_id"])))
+    prev_turn = int(turns[-2]["turn"]) if len(turns) >= 2 else None
+    prev_p = 0.0
+    for turn, p, _uid in hist:
+        if turn == prev_turn:
+            prev_p = p
+    argmax = max(hist, key=lambda x: x[1]) if hist else None
+    span = 0
+    long_range = False
+    if argmax is not None:
+        span = int(dst["turn"]) - int(argmax[0])
+        long_range = span >= 2
+    return {
+        "argmax_src_turn": None if argmax is None else int(argmax[0]),
+        "argmax_src_utterance_id": None if argmax is None else int(argmax[2]),
+        "argmax_prob": 0.0 if argmax is None else float(argmax[1]),
+        "prev_turn": prev_turn,
+        "prev_prob": prev_p,
+        "span": span,
+        "long_range": long_range,
+        "root_prob": _f(row[0]) if int(row.numel()) else 0.0,
+        "in_window_hist": [
+            {"turn": t, "prob": p, "utterance_id": u}
+            for t, p, u in sorted(hist, key=lambda x: -x[1])[:5]
+        ],
+    }
+
+
+def last_speaker_count(case: Dict[str, Any]) -> int:
+    spk = case.get("last_node_speaker_id")
+    if spk is None:
+        return 0
+    return sum(1 for t in case.get("conversation") or [] if int(t["speaker_id"]) == int(spk))
+
+
+def target_mentioned(text: str, target: str) -> bool:
+    t = str(target or "").strip()
+    s = str(text or "")
+    if t and t in s:
+        return True
+    if len(t) >= 4:
+        for n in range(len(t) - 1):
+            piece = t[n : n + 2]
+            if piece and piece in s:
+                return True
+    return False
+
+
+def score_cross_speaker(c: Dict[str, Any]) -> float:
+    if not c.get("correct") or not (SHORT_MIN <= int(c["n_turns"]) <= SHORT_MAX):
+        return -1e9
+    if int(c["n_speakers_in_doc"]) < 2:
+        return -1e9
+    n_last = last_speaker_count(c)
+    if n_last >= int(c["n_turns"]) - 1:
+        return -1e9
+    wr = c.get("window_reply") or {}
+    if float(wr.get("prev_prob") or 0.0) >= 0.40:
+        return -1e9
+    rel = c["relation_importance"]
+    score = 0.0
+    score += 1.3 * int(c["n_speakers_in_doc"])
+    score += 0.8 * float(rel["temporal"])
+    score -= 1.2 * (n_last / float(c["n_turns"]))
+    score -= 1.0 * float(wr.get("prev_prob") or 0.0)
+    score -= 0.4 * float(rel["speaker"])
+    return score
+
+
+def score_speaker_history(c: Dict[str, Any]) -> float:
+    if not c.get("correct") or not (SHORT_MIN <= int(c["n_turns"]) <= SHORT_MAX):
+        return -1e9
+    n_last = last_speaker_count(c)
+    if n_last < 2:
+        return -1e9
+    rel = c["relation_importance"]
+    score = 2.4 * float(rel["speaker"]) + 0.6 * n_last
+    if c.get("relation_argmax") == "speaker":
+        score += 1.0
+    return score
+
+
+def score_long_range_reply(c: Dict[str, Any]) -> float:
+    if not c.get("correct") or not (SHORT_MIN <= int(c["n_turns"]) <= SHORT_MAX):
+        return -1e9
+    wr = c.get("window_reply") or {}
+    if not wr.get("long_range"):
+        return -1e9
+    ap = float(wr.get("argmax_prob") or 0.0)
+    pp = float(wr.get("prev_prob") or 0.0)
+    if ap < 0.12 or pp >= ap:
+        return -1e9
+    return 3.2 * ap - 2.4 * pp + 0.35 * float(wr.get("span") or 0)
+
+
+def score_implicit_stance(c: Dict[str, Any]) -> float:
+    if not c.get("correct") or not (SHORT_MIN <= int(c["n_turns"]) <= SHORT_MAX):
+        return -1e9
+    if target_mentioned(c.get("last_text") or "", c.get("target") or ""):
+        return -1e9
+    if c.get("semantic_argmax") == "background":
+        return -1e9
+    sem = c.get("target_semantic_preference") or {}
+    name = c.get("semantic_argmax") or "against"
+    score = 2.2 * float(sem.get(name) or 0.0)
+    if c.get("gold_name") == "neutral":
+        score += 0.4
+    last = str(c.get("last_text") or "")
+    score += 0.25 * max(0.0, 1.0 - len(last) / 80.0)
+    return score
+
+
+ROLE_SCORERS = {
+    "cross_speaker": score_cross_speaker,
+    "speaker_history": score_speaker_history,
+    "long_range_reply": score_long_range_reply,
+    "implicit_stance": score_implicit_stance,
+}
+
+
+def pick_short_roles(short_cases: List[Dict[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
+    tops: Dict[str, List[Dict[str, Any]]] = {}
+    selected: Dict[str, Dict[str, Any]] = {}
+    used = set()
+    for _cid, role, _title in SHORT_ROLES:
+        fn = ROLE_SCORERS[role]
+        ranked = sorted(short_cases, key=fn, reverse=True)
+        kept = [c for c in ranked if fn(c) > -1e8]
+        tops[role] = kept[:12]
+        pick = None
+        for c in kept:
+            if int(c["doc_id"]) in used:
+                continue
+            pick = c
+            break
+        if pick is not None:
+            used.add(int(pick["doc_id"]))
+            selected[role] = pick
+    return selected, tops
+
+
+def format_short_hit(c: Dict[str, Any], rank: int = 0) -> str:
+    rel = c["relation_importance"]
+    wr = c.get("window_reply") or {}
+    head = (
+        "%s doc=%s target=%s window=%s n=%d full=%s nspk=%d gold/pred=%s/%s "
+        "spk=%.3f dlg=%.3f tmp=%.3f rpl=%.3f Pprev=%.3f Pmax=%.3f r_src=u%s span=%s"
+        % (
+            ("#%d" % rank) if rank else "",
+            c["doc_id"],
+            (c.get("target") or "")[:24],
+            c.get("window"),
+            c["n_turns"],
+            c.get("full_n_turns"),
+            c["n_speakers_in_doc"],
+            c.get("gold_name"),
+            c.get("pred_name"),
+            rel["speaker"],
+            rel["dialogue"],
+            rel["temporal"],
+            rel["reply"],
+            float(wr.get("prev_prob") or 0.0),
+            float(wr.get("argmax_prob") or 0.0),
+            wr.get("argmax_src_turn"),
+            wr.get("span"),
+        )
+    )
+    lines = [head]
+    conv = c.get("conversation") or []
+    last_turn = int(conv[-1]["turn"]) if conv else -1
+    for t in conv:
+        text = str(t.get("text") or "").replace("\n", " ")
+        if len(text) > 72:
+            text = text[:72] + "…"
+        mark = " <CUR>" if int(t["turn"]) == last_turn else ""
+        lines.append(
+            "  u%d | S%s | %s | %s%s"
+            % (t["turn"], t["speaker_id"], t.get("gold_turn_name"), text, mark)
+        )
+    return "\n".join(lines)
+
+
+def in_doc_temporal_edges(turns: List[Dict[str, Any]]) -> List[Dict[str, int]]:
+    """Consecutive turns inside this document only."""
+    return [
+        {"src_turn": int(turns[i]["turn"]), "dst_turn": int(turns[i + 1]["turn"])}
+        for i in range(len(turns) - 1)
+    ]
+
+
+def in_doc_speaker_edges(turns: List[Dict[str, Any]]) -> List[Dict[str, int]]:
+    """Same-speaker history inside this document. May skip other speakers.
+
+    These are Speaker-hyperedge links, not Reply.
+    """
+    by_spk: Dict[int, List[int]] = defaultdict(list)
+    for t in turns:
+        by_spk[int(t["speaker_id"])].append(int(t["turn"]))
+    edges = []
+    for spk, idxs in sorted(by_spk.items()):
+        for a, b in zip(idxs, idxs[1:]):
+            edges.append({"src_turn": a, "dst_turn": b, "speaker_id": int(spk)})
+    return edges
+
+
+def in_doc_soft_reply_edges(
+    turns: List[Dict[str, Any]],
+    reply_probs: Optional[torch.Tensor],
+    threshold: float = 0.05,
+) -> List[Dict[str, Any]]:
+    """Soft Reply Graph restricted to this document.
+
+    Uses ReplyPredictor ``P(j|t)``. Does not use temporal adjacency.
+    Keeps P>threshold, or the in-doc argmax if every history mass is below
+    the threshold (same fallback as ``build_soft_reply_graph``).
+    ROOT is not a graph node and is not drawn.
+    """
+    if reply_probs is None:
+        return []
+    edges: List[Dict[str, Any]] = []
+    for dst in turns:
+        dn = int(dst["node_index"])
+        if dn < 0 or dn >= int(reply_probs.size(0)):
+            continue
+        row = reply_probs[dn]
+        hist: List[Tuple[Dict[str, Any], float]] = []
+        for src in turns:
+            sn = int(src["node_index"])
+            if sn < 0 or int(src["turn"]) >= int(dst["turn"]):
+                continue
+            col = sn + 1
+            if col >= int(row.numel()):
+                continue
+            hist.append((src, _f(row[col])))
+        kept = [(s, p) for s, p in hist if p > threshold]
+        if not kept and hist:
+            kept = [max(hist, key=lambda x: x[1])]
+        for src, p in kept:
+            edges.append(
+                {
+                    "src_turn": int(src["turn"]),
+                    "dst_turn": int(dst["turn"]),
+                    "src_utterance_id": int(src["utterance_id"]),
+                    "dst_utterance_id": int(dst["utterance_id"]),
+                    "src_speaker_id": int(src["speaker_id"]),
+                    "dst_speaker_id": int(dst["speaker_id"]),
+                    "prob": p,
+                    "source": "soft_reply_P(j|t)",
+                }
+            )
+    return edges
+
+
 def incoming_soft_edges(
     node: int,
     edge_index: Optional[torch.Tensor],
@@ -284,17 +588,20 @@ def dialogue_score(case: Dict[str, Any]) -> float:
     # Dialogue case wants many speakers, distributed reply, dialogue gate on top.
     score = 0.0
     score += 3.0 * gold_eq
-    score += 2.5 * g_dlg
-    score += 1.5 * dlg_is_max
+    score += 4.0 * g_dlg
+    score += 5.0 * dlg_is_max
     score += 0.6 * min(n_spk, 5) / 5.0
     score += 0.4 * min(n_turn, 8) / 8.0
-    score -= 1.8 * speaker_dom
+    score -= 2.5 * speaker_dom
+    score -= 2.0 * max(0.0, g_temp - g_dlg)
     score -= 1.2 * max(0.0, prev_p - 0.25)
     score -= 0.8 * max(0.0, max_hist - 0.40)
     if n_spk < 2:
         score -= 2.0
     if not case.get("readable"):
         score -= 1.5
+    if not dlg_is_max:
+        score -= 4.0
     _ = g_temp, g_rep
     return score
 
@@ -451,12 +758,20 @@ def extract_case(
         ),
         "conversation": turns,
         "last_node_speaker_id": int(speaker_ids[node]) if 0 <= node < len(speaker_ids) else None,
+        "in_doc_temporal_edges": in_doc_temporal_edges(turns),
+        "in_doc_speaker_edges": in_doc_speaker_edges(turns),
+        "in_doc_reply_edges": in_doc_soft_reply_edges(turns, reply_probs),
+        "dialogue_members": [int(t["turn"]) for t in turns],
+        "window_reply": window_reply_focus(turns, reply_probs),
     }
 
 
-def run_split(model, dataset, records_by_target, device) -> List[Dict[str, Any]]:
+def run_split(
+    model, dataset, records_by_target, device, prefix_len: int = SHORT_WINDOW
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     model.eval()
     cases: List[Dict[str, Any]] = []
+    short_cases: List[Dict[str, Any]] = []
     with torch.no_grad():
         for idx in range(len(dataset)):
             item = dataset[idx]
@@ -496,16 +811,12 @@ def run_split(model, dataset, records_by_target, device) -> List[Dict[str, Any]]
             final_docs = batch["doc_final_doc_ids"].cpu().tolist()
             final_nodes = batch["doc_final_node_index"].cpu().tolist()
             final_true = batch["doc_final_true"].cpu().tolist()
-            for doc, node, gold in zip(final_docs, final_nodes, final_true):
-                rec = rec_by_doc.get(int(doc))
-                if rec is None:
-                    continue
-                node = int(node)
+            def _one(rec, node, gold, pred, window, full_n):
                 case = extract_case(
                     rec=rec,
-                    node=node,
+                    node=int(node),
                     gold=int(gold),
-                    pred=int(preds[node]),
+                    pred=int(pred),
                     fusion_gate=fusion_gate,
                     target_alpha=alpha,
                     reply_probs=reply_probs,
@@ -520,15 +831,44 @@ def run_split(model, dataset, records_by_target, device) -> List[Dict[str, Any]]
                     target_text=target_text,
                     target_type=str(target_type),
                 )
+                case["window"] = window
+                case["full_n_turns"] = int(full_n)
                 case["provided_match_score"] = match_provided(rec)
                 case["dialogue_score"] = dialogue_score(case)
-                cases.append(case)
+                return case
+
+            for doc, node, gold in zip(final_docs, final_nodes, final_true):
+                rec = rec_by_doc.get(int(doc))
+                if rec is None:
+                    continue
+                node = int(node)
+                full_n = len(rec.get("sentences") or [])
+                cases.append(
+                    _one(rec, node, int(gold), int(preds[node]), "doc_final", full_n)
+                )
+                if full_n < SHORT_MIN:
+                    continue
+                L = min(int(prefix_len), full_n)
+                if L < SHORT_MIN:
+                    continue
+                prec = slice_record(rec, L)
+                gids = prec.get("global_ids") or []
+                labs = [int(x) for x in (prec.get("all_labels") or [])]
+                if not gids or not labs or int(labs[-1]) < 0:
+                    continue
+                pnode = uid_to_node.get(int(gids[-1]))
+                if pnode is None:
+                    continue
+                window = "doc_final" if L == full_n else "prefix"
+                short_cases.append(
+                    _one(prec, pnode, int(labs[-1]), int(preds[int(pnode)]), window, full_n)
+                )
             print(
                 "extracted target %d/%d %s docs=%d"
                 % (idx + 1, len(dataset), target_text[:40], len(final_docs)),
                 flush=True,
             )
-    return cases
+    return cases, short_cases
 
 
 def write_csv(path: Path, rows: List[Dict[str, Any]], fieldnames: List[str]) -> None:
@@ -706,6 +1046,7 @@ def main() -> None:
     p.add_argument("--ckpt", default="")
     p.add_argument("--cuda-index", type=int, default=None)
     p.add_argument("--out", default=str(OUT_DIR))
+    p.add_argument("--prefix-len", type=int, default=SHORT_WINDOW)
     args = p.parse_args()
 
     cfg = load_config(args.config)
@@ -731,7 +1072,9 @@ def main() -> None:
     model.to(device)
     model.eval()
 
-    cases = run_split(model, test_ds, by_target, device)
+    cases, short_cases = run_split(
+        model, test_ds, by_target, device, prefix_len=int(args.prefix_len)
+    )
     if not cases:
         raise SystemExit("no last-sentence docs extracted")
 
@@ -739,15 +1082,22 @@ def main() -> None:
     provided = provided_hits[0] if provided_hits and provided_hits[0]["provided_match_score"] >= 2.0 else None
 
     ranked = sorted(cases, key=lambda c: c["dialogue_score"], reverse=True)
-    # Prefer gold==pred and multi-speaker for the published top-10.
     preferred = [
         c
         for c in ranked
         if c["correct"]
+        and c["relation_argmax"] == "dialogue"
         and c["n_speakers_in_doc"] >= 2
         and c["n_turns"] >= 3
         and c["readable"]
+        and not (c.get("reply_analysis") or {}).get("dominated_by_direct_or_one_reply")
     ]
+    if not preferred:
+        preferred = [
+            c
+            for c in ranked
+            if c["relation_argmax"] == "dialogue" and c["n_speakers_in_doc"] >= 2
+        ]
     pool = preferred if preferred else ranked
     top10 = pool[:10]
     recommended = None
@@ -760,6 +1110,11 @@ def main() -> None:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    write_csv(
+        out / "all_last_sentences.csv",
+        [flatten_case(c) for c in cases],
+        fieldnames=list(flatten_case(cases[0]).keys()),
+    )
     (out / "case4_candidates.json").write_text(
         json.dumps(
             {
@@ -893,6 +1248,65 @@ def main() -> None:
         ],
     )
     write_md(out / "case_study_analysis.md", ckpt, provided, top10, recommended)
+
+    selected_short, short_tops = pick_short_roles(short_cases)
+    short_dump = {
+        "prefix_len": int(args.prefix_len),
+        "n_short_windows": len(short_cases),
+        "reply_source": "in-window Soft Reply P(j|t); not consecutive-turn adjacency",
+        "eval_anchor": "prefix-final utterance gold/pred (not necessarily official doc-final)",
+        "selected": {},
+        "top": {},
+    }
+    paper_cases = []
+    print("==== SHORT TEST SEARCH window=%d (all %d prefix windows) ====" % (int(args.prefix_len), len(short_cases)), flush=True)
+    for cid, role, title in SHORT_ROLES:
+        hits = short_tops.get(role) or []
+        pick = selected_short.get(role)
+        short_dump["top"][role] = hits[:8]
+        print("\n-- %s (%s)  hits=%d --" % (role, title, len(hits)), flush=True)
+        if pick is None:
+            print("  no candidate", flush=True)
+            continue
+        pick = dict(pick)
+        pick["case_id"] = cid
+        pick["role"] = title
+        short_dump["selected"][role] = pick
+        paper_cases.append(pick)
+        print("PICKED", format_short_hit(pick), flush=True)
+        for i, c in enumerate(hits[:5], 1):
+            if int(c["doc_id"]) == int(pick["doc_id"]):
+                continue
+            print(format_short_hit(c, i), flush=True)
+    (out / "short_case_candidates.json").write_text(
+        json.dumps(short_dump, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    if paper_cases:
+        (out / "four_cases.json").write_text(
+            json.dumps(
+                {
+                    "checkpoint": str(ckpt),
+                    "reply_source": (
+                        "in-doc Soft Reply P(j|t)>0.05 from ReplyPredictor; "
+                        "not consecutive-turn adjacency"
+                    ),
+                    "cases": paper_cases,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from visualize_case_study import render_extracted_cases
+
+        viz_paths = render_extracted_cases(paper_cases, out, checkpoint=str(ckpt))
+        print("wrote case-study figures: %s" % viz_paths, flush=True)
+
     print("wrote %s (%d docs, top10=%d)" % (out, len(cases), len(top10)), flush=True)
     if provided is None:
         print("provided English case: NO MATCH on the Chinese test JSON", flush=True)
