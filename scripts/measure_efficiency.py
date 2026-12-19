@@ -11,9 +11,48 @@ over that epoch.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def assert_gpu_exclusive(cuda_index: int) -> None:
+    """Refuse to start if another compute process is already on this GPU."""
+    cmd = [
+        "nvidia-smi",
+        "--id=%d" % int(cuda_index),
+        "--query-compute-apps=pid,process_name,used_gpu_memory",
+        "--format=csv,noheader",
+    ]
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+    except FileNotFoundError:
+        raise SystemExit("nvidia-smi not found; cannot confirm exclusive GPU")
+    except subprocess.CalledProcessError as e:
+        raise SystemExit("nvidia-smi failed: %s" % ((e.output or e),))
+    self_pid = os.getpid()
+    others = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid != self_pid:
+            others.append(ln)
+    if others:
+        raise SystemExit(
+            "GPU %d is not exclusive. Efficiency runs need one job per card:\n  %s"
+            % (int(cuda_index), "\n  ".join(others))
+        )
+    print("gpu %d exclusive: ok" % int(cuda_index), flush=True)
 
 import torch
 from torch.utils.data import DataLoader
@@ -45,6 +84,7 @@ def main() -> None:
         "cuda:%d" % cfg.cuda_index if torch.cuda.is_available() else "cpu"
     )
     if torch.cuda.is_available():
+        assert_gpu_exclusive(cfg.cuda_index)
         torch.cuda.set_device(cfg.cuda_index)
 
     train_dataset = build_dataset(cfg, cfg.train_path)

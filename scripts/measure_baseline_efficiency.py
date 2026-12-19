@@ -8,11 +8,11 @@ max_memory_allocated. Inference is the test pass only.
 
 Uses Chinese-RoBERTa-wwm-ext for all four, matching Ding et al. (ZS-CSD).
 Default batch size 16 is the ZS-CSD paper setting for every PLM baseline
-(Ding et al., ACL 2025 Findings, §5.2). Sequence cap is BERT's 512:
-Branch-BERT concatenates the branch and truncates at 512 (Li et al.);
+(Ding et al., ACL 2025 Findings, §5.2). Sequence cap is 256 (not BERT's
+512): a 512-token train loop inflates PLM wall time against GraphCSD,
+which never encodes raw tokens. Branch-BERT concatenates the branch;
 GLAN concatenates the conversation; SITPCL encodes each utterance-target
-pair so the whole dialogue is not packed into one 512 window. Padding is
-dynamic (pad to the longest item in the batch, not to 512).
+pair. Padding is dynamic (pad to the longest item in the batch, not to 256).
 
 This run is for efficiency, not Table-1 F1.
 
@@ -22,10 +22,49 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List
+
+
+def assert_gpu_exclusive(cuda_index: int) -> None:
+    """Refuse to start if another compute process is already on this GPU."""
+    cmd = [
+        "nvidia-smi",
+        "--id=%d" % int(cuda_index),
+        "--query-compute-apps=pid,process_name,used_gpu_memory",
+        "--format=csv,noheader",
+    ]
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+    except FileNotFoundError:
+        raise SystemExit("nvidia-smi not found; cannot confirm exclusive GPU")
+    except subprocess.CalledProcessError as e:
+        raise SystemExit("nvidia-smi failed: %s" % ((e.output or e),))
+    self_pid = os.getpid()
+    others = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid != self_pid:
+            others.append(ln)
+    if others:
+        raise SystemExit(
+            "GPU %d is not exclusive. Efficiency runs need one job per card:\n  %s"
+            % (int(cuda_index), "\n  ".join(others))
+        )
+    print("gpu %d exclusive: ok" % int(cuda_index), flush=True)
 
 import torch
 import torch.nn as nn
@@ -83,10 +122,10 @@ BERT_CANDIDATES = (
 )
 PAPER_BATCH_SIZE = 16
 PAPER_MAX_LENGTH = {
-    "roberta": 512,
-    "branch_bert": 512,
-    "glan": 512,
-    "sitpcl": 512,
+    "roberta": 256,
+    "branch_bert": 256,
+    "glan": 256,
+    "sitpcl": 256,
 }
 
 
@@ -517,7 +556,7 @@ def main():
         "--max-length",
         type=int,
         default=0,
-        help="0 = paper cap per model (512). Positive value overrides all models.",
+        help="0 = paper cap per model (256). Positive value overrides all models.",
     )
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--cuda-index", type=int, default=0)
@@ -525,6 +564,8 @@ def main():
     args = p.parse_args()
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        assert_gpu_exclusive(args.cuda_index)
     device = torch.device("cuda:%d" % args.cuda_index if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
         torch.cuda.set_device(args.cuda_index)
@@ -552,7 +593,7 @@ def main():
             bert_name,
             device,
             args.batch_size,
-            args.max_length if args.max_length > 0 else "paper/512",
+            args.max_length if args.max_length > 0 else "paper/256",
         ),
         flush=True,
     )
@@ -560,6 +601,8 @@ def main():
     names = ["roberta", "branch_bert", "glan", "sitpcl"] if args.model == "all" else [args.model]
     rows = []
     for name in names:
+        if torch.cuda.is_available():
+            assert_gpu_exclusive(args.cuda_index)
         rows.append(measure_one(name, args, device, tok, bert_name))
     print(json.dumps(rows, indent=2, ensure_ascii=False), flush=True)
 

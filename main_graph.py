@@ -219,6 +219,10 @@ class GraphConfig:
     reply_distillation: int = field(default=0)
     use_reply_distillation: int = field(default=0)
     reply_threshold: float = field(default=0.05)
+    # original = GraphCSD gated fusion + TargetGrounding
+    # scrf = last-layer Stance-Conditioned Relation Fusion (no independent TSA)
+    fusion_mode: str = field(default="original")
+    dump_scrf_attention: bool = field(default=True)
 
     def to_json_string(self, *args, **kwargs):
         return json.dumps(asdict(self), indent=2, sort_keys=True, ensure_ascii=False)
@@ -232,7 +236,14 @@ def load_config(config_path: str) -> GraphConfig:
 
 
 def build_model(cfg: GraphConfig):
-    # 用哪个模型由 models/__init__.py 决定
+    mode = str(getattr(cfg, "fusion_mode", "original") or "original").lower().strip()
+    if mode == "scrf":
+        from models.model_graph_5_2_scrf import HeterogeneousStanceTracerV5SCRF
+
+        logger.info("fusion_mode=scrf | last-layer Stance-Conditioned Relation Fusion")
+        return HeterogeneousStanceTracerV5SCRF(cfg)
+    # original GraphCSD: models/__init__.py selects V5RD
+    logger.info("fusion_mode=original | gated fusion + TargetGrounding")
     return HeterogeneousStanceTracerV5(cfg)
 
 
@@ -532,6 +543,7 @@ def predict_and_evaluate(
     model.eval()
     node_rows: List[Dict[str, Any]] = []
     doc_rows: List[Dict[str, Any]] = []
+    scrf_rows: List[Dict[str, Any]] = []
     eval_loss_sum = 0.0
     eval_loss_n = 0
     reply_edge_n = 0
@@ -580,6 +592,29 @@ def predict_and_evaluate(
             final_nodes = batch["doc_final_node_index"].cpu().tolist()
             final_turns = batch["doc_final_turn_index"].cpu().tolist()
             final_true = batch["doc_final_true"].cpu().tolist()
+            scrf_alpha = output.get("scrf_alpha")
+            if (
+                bool(getattr(cfg, "dump_scrf_attention", False))
+                and torch.is_tensor(scrf_alpha)
+                and scrf_alpha.dim() == 3
+            ):
+                alpha_cpu = scrf_alpha.detach().float().cpu()
+                for doc, node, turn, true in zip(
+                    final_doc_ids, final_nodes, final_turns, final_true
+                ):
+                    node_i = int(node)
+                    if 0 <= node_i < alpha_cpu.size(0):
+                        scrf_rows.append(
+                            {
+                                "doc_id": int(doc),
+                                "target": target_text,
+                                "target_type": target_type,
+                                "sentence_idx": int(turn),
+                                "true": int(true),
+                                "pred": int(preds[node_i]),
+                                "alpha": alpha_cpu[node_i].tolist(),
+                            }
+                        )
             for doc, node, turn, true in zip(final_doc_ids, final_nodes, final_turns, final_true):
                 doc_rows.append(
                     {
@@ -593,6 +628,18 @@ def predict_and_evaluate(
                         "pred": preds[node],
                     }
                 )
+
+    if pred_path is not None and scrf_rows:
+        os.makedirs(os.path.dirname(pred_path), exist_ok=True)
+        att_path = str(Path(pred_path).with_name(Path(pred_path).stem + "_scrf_alpha.json"))
+        with open(att_path, "w", encoding="utf-8") as f:
+            json.dump(scrf_rows, f, ensure_ascii=False)
+        logger.info(
+            "%s SCRF 3x4 attention written to %s (%d last-sentence rows)",
+            prefix.upper(),
+            att_path,
+            len(scrf_rows),
+        )
 
     if pred_path is not None and node_rows:
         os.makedirs(os.path.dirname(pred_path), exist_ok=True)
