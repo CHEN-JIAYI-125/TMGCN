@@ -70,6 +70,29 @@ def test_scrf_module_mask():
     print("SCRF module mask/softmax/grad ok")
 
 
+def test_scrf_query_residual():
+    torch.manual_seed(0)
+    d = 8
+    n = 3
+    base = StanceConditionedRelationFusion(d, query_residual=False)
+    res = StanceConditionedRelationFusion(d, query_residual=True)
+    res.load_state_dict(base.state_dict(), strict=False)
+    h = torch.randn(n, d)
+    messages = [torch.randn(n, d) for _ in range(4)]
+    stance_q = torch.randn(n, 3, d)
+    rel_mask = torch.ones(n, 4, dtype=torch.bool)
+    z0, a0 = base(h, messages, stance_q, rel_mask)
+    z1, a1 = res(h, messages, stance_q, rel_mask)
+    assert torch.allclose(a0, a1)
+    assert not torch.allclose(z0, z1)
+    q = res.W_q(stance_q)
+    expect = res.query_res_norm(q + z0)
+    assert torch.allclose(z1, expect, atol=1e-5)
+    z1.sum().backward()
+    assert res.W_q.weight.grad is not None
+    print("SCRF query residual LN(Q+Attn) ok")
+
+
 def test_model_forward_backward():
     try:
         from models.model_graph_5_2_scrf import HeterogeneousStanceTracerV5SCRF
@@ -119,10 +142,59 @@ def test_model_forward_backward():
     )
     assert n_nan == 0
     assert model.classifier[0].in_features == 8 * 5
+    assert out["scrf_q"].shape == (n, 3, 8)
+    assert out["scrf_q_cosine"].shape == (n, 3, 3)
     print(
         "SCRF model forward/backward ok | params=%.4fM | loss=%.4f"
         % (sum(p.numel() for p in model.parameters()) / 1e6, float(out["loss"]))
     )
+
+
+def test_scrf_variants():
+    try:
+        from models.model_graph_5_2_scrf import HeterogeneousStanceTracerV5SCRF
+    except ImportError as e:
+        print("skip variant smoke (missing dep): %s" % e)
+        return
+    torch.manual_seed(0)
+    n0, n1 = 3, 2
+    n = n0 + n1
+    batch = dict(
+        x=torch.randn(n, 16),
+        y=torch.tensor([0, 1, 2, 0, 1]),
+        speaker_hyperedge_index=torch.tensor([[0, 1, 2], [0, 0, 0]], dtype=torch.long),
+        dialogue_hyperedge_index=torch.tensor(
+            [[0, 1, 2, 3, 4], [0, 0, 0, 1, 1]], dtype=torch.long
+        ),
+        temporal_edge_index=torch.tensor([[0, 1, 3], [1, 2, 4]], dtype=torch.long),
+        reply_candidate_edge_index=torch.tensor([[0, 1, 3], [1, 2, 4]], dtype=torch.long),
+        target_knowledge=torch.randn(2, 4, 16),
+        graph_ptr=torch.tensor([0, n0, n]),
+        doc_final_node_index=torch.tensor([2, 4]),
+        target_ids=torch.tensor([0, 0, 0, 1, 1]),
+        target_type_ids=torch.tensor([0, 0, 0, 1, 1]),
+    )
+    qres = HeterogeneousStanceTracerV5SCRF(_cfg(scrf_query_residual=True))
+    assert qres.scrf.query_residual and qres.classifier[0].in_features == 8 * 5
+    out = qres(**batch)
+    out["loss"].backward()
+    assert qres.scrf.query_res_norm.weight.grad is not None
+
+    origf = HeterogeneousStanceTracerV5SCRF(_cfg(scrf_keep_orig_fusion=True))
+    assert origf.scrf_keep_orig_fusion
+    assert origf.classifier[0].in_features == 8 * 6
+    out = origf(**batch)
+    assert out["fusion_gate"] is not None and out["fusion_gate"].shape[-1] == 4
+    out["loss"].backward()
+
+    learnq = HeterogeneousStanceTracerV5SCRF(_cfg(scrf_learnable_queries=True))
+    assert learnq.scrf_queries is not None
+    out = learnq(**batch)
+    # shared queries: all nodes have the same 3 query vectors
+    assert torch.allclose(out["scrf_q"][0], out["scrf_q"][-1])
+    out["loss"].backward()
+    assert learnq.scrf_queries.grad is not None
+    print("SCRF qres / origfusion / learnq variant smokes ok")
 
 
 def test_relation_mask_empty_speaker():
@@ -143,8 +215,10 @@ def test_relation_mask_empty_speaker():
 
 def main():
     test_scrf_module_mask()
+    test_scrf_query_residual()
     test_relation_mask_empty_speaker()
     test_model_forward_backward()
+    test_scrf_variants()
     print("all SCRF smokes passed")
 
 

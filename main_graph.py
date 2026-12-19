@@ -223,6 +223,11 @@ class GraphConfig:
     # scrf = last-layer Stance-Conditioned Relation Fusion (no independent TSA)
     fusion_mode: str = field(default="original")
     dump_scrf_attention: bool = field(default=True)
+    # SCRF variants (ignored unless fusion_mode=scrf). Default off keeps the
+    # published SCRFexp_scrf checkpoint comparable.
+    scrf_query_residual: bool = field(default=False)
+    scrf_keep_orig_fusion: bool = field(default=False)
+    scrf_learnable_queries: bool = field(default=False)
 
     def to_json_string(self, *args, **kwargs):
         return json.dumps(asdict(self), indent=2, sort_keys=True, ensure_ascii=False)
@@ -240,7 +245,12 @@ def build_model(cfg: GraphConfig):
     if mode == "scrf":
         from models.model_graph_5_2_scrf import HeterogeneousStanceTracerV5SCRF
 
-        logger.info("fusion_mode=scrf | last-layer Stance-Conditioned Relation Fusion")
+        logger.info(
+            "fusion_mode=scrf | query_residual=%s keep_orig_fusion=%s learnable_queries=%s",
+            bool(getattr(cfg, "scrf_query_residual", False)),
+            bool(getattr(cfg, "scrf_keep_orig_fusion", False)),
+            bool(getattr(cfg, "scrf_learnable_queries", False)),
+        )
         return HeterogeneousStanceTracerV5SCRF(cfg)
     # original GraphCSD: models/__init__.py selects V5RD
     logger.info("fusion_mode=original | gated fusion + TargetGrounding")
@@ -593,28 +603,33 @@ def predict_and_evaluate(
             final_turns = batch["doc_final_turn_index"].cpu().tolist()
             final_true = batch["doc_final_true"].cpu().tolist()
             scrf_alpha = output.get("scrf_alpha")
+            scrf_q_cosine = output.get("scrf_q_cosine")
             if (
                 bool(getattr(cfg, "dump_scrf_attention", False))
                 and torch.is_tensor(scrf_alpha)
                 and scrf_alpha.dim() == 3
             ):
                 alpha_cpu = scrf_alpha.detach().float().cpu()
+                qcos_cpu = None
+                if torch.is_tensor(scrf_q_cosine) and scrf_q_cosine.dim() == 3:
+                    qcos_cpu = scrf_q_cosine.detach().float().cpu()
                 for doc, node, turn, true in zip(
                     final_doc_ids, final_nodes, final_turns, final_true
                 ):
                     node_i = int(node)
                     if 0 <= node_i < alpha_cpu.size(0):
-                        scrf_rows.append(
-                            {
-                                "doc_id": int(doc),
-                                "target": target_text,
-                                "target_type": target_type,
-                                "sentence_idx": int(turn),
-                                "true": int(true),
-                                "pred": int(preds[node_i]),
-                                "alpha": alpha_cpu[node_i].tolist(),
-                            }
-                        )
+                        row = {
+                            "doc_id": int(doc),
+                            "target": target_text,
+                            "target_type": target_type,
+                            "sentence_idx": int(turn),
+                            "true": int(true),
+                            "pred": int(preds[node_i]),
+                            "alpha": alpha_cpu[node_i].tolist(),
+                        }
+                        if qcos_cpu is not None and 0 <= node_i < qcos_cpu.size(0):
+                            row["q_cosine"] = qcos_cpu[node_i].tolist()
+                        scrf_rows.append(row)
             for doc, node, turn, true in zip(final_doc_ids, final_nodes, final_turns, final_true):
                 doc_rows.append(
                     {
@@ -640,6 +655,31 @@ def predict_and_evaluate(
             att_path,
             len(scrf_rows),
         )
+        try:
+            from models.scrf import collapse_verdict, summarize_scrf_attention
+
+            alpha_t = torch.tensor([r["alpha"] for r in scrf_rows], dtype=torch.float32)
+            qcos_t = None
+            if any("q_cosine" in r for r in scrf_rows):
+                qcos_t = torch.tensor(
+                    [r.get("q_cosine") or [[0.0] * 3] * 3 for r in scrf_rows],
+                    dtype=torch.float32,
+                )
+            stats = summarize_scrf_attention(alpha_t, qcos_t)
+            stats["verdict"] = collapse_verdict(stats)
+            stats_path = str(
+                Path(pred_path).with_name(Path(pred_path).stem + "_scrf_attention_stats.json")
+            )
+            with open(stats_path, "w", encoding="utf-8") as f:
+                json.dump(stats, f, ensure_ascii=False, indent=2)
+            logger.info(
+                "%s SCRF attention stats | %s | written to %s",
+                prefix.upper(),
+                stats["verdict"],
+                stats_path,
+            )
+        except Exception as exc:
+            logger.warning("SCRF attention summary skipped: %s", exc)
 
     if pred_path is not None and node_rows:
         os.makedirs(os.path.dirname(pred_path), exist_ok=True)

@@ -2,16 +2,15 @@
 # -*- coding: utf-8 -*-
 """Stance-Conditioned Relation Fusion (SCRF).
 
-Three target-specific stance descriptions (Favor / Against / Neutral) are
-Queries; four multiplex relation messages are Keys/Values. Softmax is over
-relations for each stance, with masking for missing graphs (e.g. no Speaker
-hypergraph on MT-CSD).
+Three stance Queries (Favor / Against / Neutral) attend over four multiplex
+relation messages as Keys/Values. Softmax is over relations for each stance,
+with masking for missing graphs (e.g. no Speaker hypergraph on MT-CSD).
 
 Does not change how those messages are produced.
 """
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -21,18 +20,27 @@ NUM_STANCES = 3  # favor / against / neutral
 NUM_RELATIONS = 4  # speaker / dialogue / temporal / reply
 # Frozen target_knowledge rows: [raw, background, favor, against]
 STANCE_KNOWLEDGE_ROWS = (2, 3, 1)  # favor, against, background-as-neutral
+STANCE_NAMES = ("favor", "against", "neutral")
+REL_NAMES = ("speaker", "dialogue", "temporal", "reply")
 
 
 class StanceConditionedRelationFusion(nn.Module):
-    """Q_c = W_Q t_c; K_i^r = W_K [h; m^r; h ⊙ m^r]; V_i^r = W_V m^r."""
+    """Q_c = W_Q t_c; K_i^r = W_K [h; m^r; h ⊙ m^r]; V_i^r = W_V m^r.
 
-    def __init__(self, hidden_size: int):
+    Default: z_c = sum_r alpha_{c,r} V^r  (relation values only).
+    Query residual: z_c = LN(Q_c + Attn) so the stance prior itself remains
+    in the fused vector.
+    """
+
+    def __init__(self, hidden_size: int, query_residual: bool = False):
         super().__init__()
         self.hidden_size = int(hidden_size)
+        self.query_residual = bool(query_residual)
         self.scale = float(hidden_size) ** -0.5
         self.W_q = nn.Linear(hidden_size, hidden_size, bias=False)
         self.W_k = nn.Linear(hidden_size * 3, hidden_size, bias=False)
         self.W_v = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.query_res_norm = nn.LayerNorm(hidden_size) if self.query_residual else None
 
     def forward(
         self,
@@ -45,7 +53,7 @@ class StanceConditionedRelationFusion(nn.Module):
 
         ``rel_mask`` is True where the relation exists for that node.
         Softmax is over the relation axis. Fully masked nodes get z = 0
-        and alpha = 0 (no NaN).
+        (or LN(Q) when query residual is on) and alpha = 0 (no NaN).
         """
         if len(messages) != NUM_RELATIONS:
             raise ValueError("SCRF expects 4 relation messages, got %d" % len(messages))
@@ -72,7 +80,11 @@ class StanceConditionedRelationFusion(nn.Module):
         alpha = torch.softmax(scores, dim=-1)
         alpha = torch.nan_to_num(alpha, nan=0.0)
         alpha = alpha * keep.to(dtype=alpha.dtype)
-        z = torch.einsum("ncr,nrd->ncd", alpha, v)
+        attn = torch.einsum("ncr,nrd->ncd", alpha, v)
+        if self.query_residual:
+            z = self.query_res_norm(q + attn)
+        else:
+            z = attn
         return z, alpha
 
 
@@ -147,3 +159,90 @@ def relation_availability_mask(
     if active[3] and reply_candidate_edge_index.size(1) > 0:
         mark(3, reply_candidate_edge_index[1])
     return mask
+
+
+def query_pairwise_cosine(stance_q: torch.Tensor) -> torch.Tensor:
+    """Cosine between the 3 stance queries. ``stance_q`` is [N, 3, D] -> [N, 3, 3]."""
+    q = F.normalize(stance_q.float(), dim=-1, eps=1e-8)
+    return torch.matmul(q, q.transpose(-1, -2))
+
+
+def summarize_scrf_attention(
+    alpha: torch.Tensor,
+    query_cosine: Optional[torch.Tensor] = None,
+) -> Dict[str, Any]:
+    """Collapse diagnostics over last-sentence attention ``alpha`` [N, 3, 4]."""
+    if alpha.dim() != 3 or alpha.size(1) != NUM_STANCES or alpha.size(2) != NUM_RELATIONS:
+        raise ValueError("alpha must be [N, 3, 4], got %s" % (tuple(alpha.shape),))
+    a = alpha.detach().float()
+    n = int(a.size(0))
+    mean_alpha = a.mean(dim=0)
+    std_alpha = a.std(dim=0, unbiased=False)
+    log_r = float(NUM_RELATIONS)
+    p = a.clamp_min(1e-12)
+    entropy = -(p * p.log()).sum(dim=-1) / torch.log(torch.tensor(log_r, dtype=a.dtype))
+    mean_ent = entropy.mean(dim=0)
+    # pairwise cosine of the 3 attention distributions (collapse proxy)
+    a_n = F.normalize(a, dim=-1, eps=1e-8)
+    att_cos = torch.matmul(a_n, a_n.transpose(-1, -2))  # [N, 3, 3]
+    pairs = ((0, 1), (0, 2), (1, 2))
+    pair_names = ("favor-against", "favor-neutral", "against-neutral")
+    att_pair = {
+        name: float(att_cos[:, i, j].mean()) for name, (i, j) in zip(pair_names, pairs)
+    }
+    # L1 distance between stance attention rows
+    att_l1 = {
+        name: float((a[:, i] - a[:, j]).abs().sum(dim=-1).mean())
+        for name, (i, j) in zip(pair_names, pairs)
+    }
+    out: Dict[str, Any] = {
+        "n": n,
+        "mean_alpha": {
+            STANCE_NAMES[c]: {REL_NAMES[r]: float(mean_alpha[c, r]) for r in range(NUM_RELATIONS)}
+            for c in range(NUM_STANCES)
+        },
+        "std_alpha": {
+            STANCE_NAMES[c]: {REL_NAMES[r]: float(std_alpha[c, r]) for r in range(NUM_RELATIONS)}
+            for c in range(NUM_STANCES)
+        },
+        "mean_entropy_norm": {STANCE_NAMES[c]: float(mean_ent[c]) for c in range(NUM_STANCES)},
+        "attention_cosine": att_pair,
+        "attention_l1": att_l1,
+        "mean_attention_cosine_offdiag": float(
+            (att_cos[:, 0, 1] + att_cos[:, 0, 2] + att_cos[:, 1, 2]).mean() / 3.0
+        ),
+    }
+    if query_cosine is not None and query_cosine.numel():
+        qc = query_cosine.detach().float()
+        if qc.dim() == 2:
+            qc = qc.unsqueeze(0)
+        q_pair = {
+            name: float(qc[:, i, j].mean()) for name, (i, j) in zip(pair_names, pairs)
+        }
+        out["query_cosine"] = q_pair
+        out["mean_query_cosine_offdiag"] = float(
+            (qc[:, 0, 1] + qc[:, 0, 2] + qc[:, 1, 2]).mean() / 3.0
+        )
+    return out
+
+
+def collapse_verdict(stats: Dict[str, Any]) -> str:
+    """Short read of whether the three stance queries collapsed."""
+    att = float(stats.get("mean_attention_cosine_offdiag") or 0.0)
+    qcos = stats.get("mean_query_cosine_offdiag")
+    bits = []
+    if att >= 0.95:
+        bits.append("attention nearly identical across stance queries (cosine=%.3f)" % att)
+    elif att >= 0.85:
+        bits.append("attention highly similar across stance queries (cosine=%.3f)" % att)
+    else:
+        bits.append("attention differs across stance queries (cosine=%.3f)" % att)
+    if qcos is not None:
+        qcos = float(qcos)
+        if qcos >= 0.90:
+            bits.append("queries collapsed (cosine=%.3f)" % qcos)
+        elif qcos >= 0.70:
+            bits.append("queries moderately aligned (cosine=%.3f)" % qcos)
+        else:
+            bits.append("queries remain distinct (cosine=%.3f)" % qcos)
+    return "; ".join(bits)
