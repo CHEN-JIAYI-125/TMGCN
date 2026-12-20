@@ -228,6 +228,17 @@ class GraphConfig:
     scrf_query_residual: bool = field(default=False)
     scrf_keep_orig_fusion: bool = field(default=False)
     scrf_learnable_queries: bool = field(default=False)
+    # Target-Conditioned Multiplex Graph Construction (TCMGC). Off = wo_tsa.
+    use_target_graph: bool = field(default=False)
+    target_graph_mode: str = field(default="full")
+    target_graph_hidden: int = field(default=128)
+    target_graph_dropout: float = field(default=0.1)
+    target_graph_gate_bias: float = field(default=2.0)
+    target_graph_shared_scorer: bool = field(default=True)
+    target_graph_hyper_mode: str = field(default="source")
+    target_graph_knowledge: str = field(default="full")
+    target_graph_force_ones: bool = field(default=False)
+    dump_target_gates: bool = field(default=True)
 
     def to_json_string(self, *args, **kwargs):
         return json.dumps(asdict(self), indent=2, sort_keys=True, ensure_ascii=False)
@@ -242,6 +253,18 @@ def load_config(config_path: str) -> GraphConfig:
 
 def build_model(cfg: GraphConfig):
     mode = str(getattr(cfg, "fusion_mode", "original") or "original").lower().strip()
+    if bool(getattr(cfg, "use_target_graph", False)):
+        from models.model_graph_5_2_tcmgc import HeterogeneousStanceTracerV5TCMGC
+
+        logger.info(
+            "use_target_graph=true | mode=%s hyper_mode=%s knowledge=%s force_ones=%s bottleneck=%d",
+            getattr(cfg, "target_graph_mode", "full"),
+            getattr(cfg, "target_graph_hyper_mode", "source"),
+            getattr(cfg, "target_graph_knowledge", "full"),
+            bool(getattr(cfg, "target_graph_force_ones", False)),
+            int(getattr(cfg, "target_graph_hidden", 128) or 128),
+        )
+        return HeterogeneousStanceTracerV5TCMGC(cfg)
     if mode == "scrf":
         from models.model_graph_5_2_scrf import HeterogeneousStanceTracerV5SCRF
 
@@ -554,6 +577,7 @@ def predict_and_evaluate(
     node_rows: List[Dict[str, Any]] = []
     doc_rows: List[Dict[str, Any]] = []
     scrf_rows: List[Dict[str, Any]] = []
+    tcmgc_stat_rows: List[Dict[str, Any]] = []
     eval_loss_sum = 0.0
     eval_loss_n = 0
     reply_edge_n = 0
@@ -577,6 +601,12 @@ def predict_and_evaluate(
             preds = logits.argmax(dim=-1).cpu().tolist()
             target_text = dataset.target_texts[idx]
             target_type = getattr(dataset, "target_types", [""] * len(dataset))[idx]
+            if bool(getattr(cfg, "dump_target_gates", False)):
+                gst = output.get("tcmgc_gate_stats")
+                if isinstance(gst, dict) and gst:
+                    row = {"target": target_text, "target_type": target_type}
+                    row.update(gst)
+                    tcmgc_stat_rows.append(row)
 
             doc_ids = batch["dialogue_ids"].cpu().tolist()
             utterance_ids = batch["utterance_ids"].cpu().tolist()
@@ -643,6 +673,20 @@ def predict_and_evaluate(
                         "pred": preds[node],
                     }
                 )
+
+    if pred_path is not None and tcmgc_stat_rows:
+        os.makedirs(os.path.dirname(pred_path), exist_ok=True)
+        gate_path = str(
+            Path(pred_path).with_name(Path(pred_path).stem + "_tcmgc_gate_stats.json")
+        )
+        with open(gate_path, "w", encoding="utf-8") as f:
+            json.dump(tcmgc_stat_rows, f, ensure_ascii=False, default=str)
+        logger.info(
+            "%s TCMGC gate stats written to %s (%d graphs)",
+            prefix.upper(),
+            gate_path,
+            len(tcmgc_stat_rows),
+        )
 
     if pred_path is not None and scrf_rows:
         os.makedirs(os.path.dirname(pred_path), exist_ok=True)
