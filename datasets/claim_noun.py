@@ -142,3 +142,41 @@ def attach_opp_labels(graphs: List[Any]) -> int:
         graph.opp_y = opp
     logger.info("opposite aux labels on %d claim nodes", n_opp)
     return n_opp
+
+
+def summarize_opp_labels(graphs: List[Any]) -> Dict[str, Any]:
+    """Read-only coverage of opp_y. Does not change labels or training."""
+    n_nodes = n_opp = n_claim = n_neg = n_self = n_opp_self = 0
+    self_examples: List[str] = []
+    for graph in graphs:
+        n = int(graph.num_nodes)
+        n_nodes += n
+        typ = str(getattr(graph, "target_type", "") or "")
+        related = str(getattr(graph, "related_noun_text", "") or "")
+        target = str(getattr(graph, "target_text", "") or "")
+        if typ == "c":
+            n_claim += n
+            if int(getattr(graph, "claim_negated", 0)) == 1:
+                n_neg += n
+            if related and related == target:
+                n_self += 1
+                if len(self_examples) < 8:
+                    self_examples.append(target)
+        opp = getattr(graph, "opp_y", None)
+        n_valid = 0
+        if opp is not None and getattr(opp, "numel", lambda: 0)() == n:
+            n_valid = int((opp != -100).sum())
+            n_opp += n_valid
+            if related and related == target:
+                n_opp_self += n_valid
+    return {
+        "n_graphs": len(graphs),
+        "n_nodes": n_nodes,
+        "n_claim_nodes": n_claim,
+        "n_negated_claim_nodes": n_neg,
+        "n_valid_opp_y": n_opp,
+        "pct_nodes_with_opp_y": 100.0 * n_opp / max(1, n_nodes),
+        "n_claim_graphs_related_equals_self": n_self,
+        "n_opp_y_on_self_related": n_opp_self,
+        "self_related_examples": self_examples,
+    }

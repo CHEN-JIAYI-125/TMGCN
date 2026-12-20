@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 REL_SPEAKER = 0
 REL_DIALOGUE = 1
@@ -78,7 +77,7 @@ def hyperedge_mean(
 
 
 def gate_summary(name: str, gate: Optional[torch.Tensor]) -> Dict[str, float]:
-    if gate is None or gate.numel() == 0:
+    if gate is None or (torch.is_tensor(gate) and gate.numel() == 0):
         return {
             "name": name,
             "n": 0,
@@ -86,19 +85,19 @@ def gate_summary(name: str, gate: Optional[torch.Tensor]) -> Dict[str, float]:
             "std": 0.0,
             "min": 0.0,
             "max": 0.0,
-            "frac_lt_0.1": 0.0,
-            "frac_gt_0.9": 0.0,
+            "frac_lt_0.2": 0.0,
+            "frac_gt_0.8": 0.0,
         }
     g = gate.detach().float().reshape(-1)
     return {
         "name": name,
         "n": int(g.numel()),
         "mean": float(g.mean()),
-        "std": float(g.std(unbiased=False)),
+        "std": float(g.std(unbiased=False) if g.numel() > 1 else 0.0),
         "min": float(g.min()),
         "max": float(g.max()),
-        "frac_lt_0.1": float((g < 0.1).float().mean()),
-        "frac_gt_0.9": float((g > 0.9).float().mean()),
+        "frac_lt_0.2": float((g < 0.2).float().mean()),
+        "frac_gt_0.8": float((g > 0.8).float().mean()),
     }
 
 
@@ -132,12 +131,17 @@ class TargetKnowledgeEncoder(nn.Module):
 
 
 class TargetConditionedScorer(nn.Module):
-    """Shared sigmoid gate over (receiver, sender-or-hyperedge, target, rel)."""
+    """Shared sigmoid gate: Linear(6*128+16) -> GELU -> Dropout -> Linear(1).
+
+    z_a = W_h(a), z_b = W_h(b), z_t = t (already bottleneck-d). Relation
+    embedding is 16-d. No neighbor-softmax.
+    """
 
     def __init__(
         self,
         hidden_size: int,
         bottleneck: int = 128,
+        relation_dim: int = 16,
         dropout: float = 0.1,
         gate_bias: float = 2.0,
         shared: bool = True,
@@ -145,12 +149,11 @@ class TargetConditionedScorer(nn.Module):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.bottleneck = int(bottleneck)
+        self.relation_dim = int(relation_dim)
         self.shared = bool(shared)
         self.W_h = nn.Linear(self.hidden_size, self.bottleneck, bias=False)
-        self.W_k = nn.Linear(self.bottleneck, self.bottleneck, bias=False)
-        self.rel_emb = nn.Embedding(NUM_RELATIONS, self.bottleneck)
-        in_dim = self.bottleneck * 7
-        self.dropout = nn.Dropout(float(dropout))
+        self.rel_emb = nn.Embedding(NUM_RELATIONS, self.relation_dim)
+        in_dim = self.bottleneck * 6 + self.relation_dim
 
         def _mlp() -> nn.Sequential:
             mlp = nn.Sequential(
@@ -185,12 +188,12 @@ class TargetConditionedScorer(nn.Module):
         """Returns gate [E] in (0, 1). Empty E -> empty tensor."""
         if h_i.numel() == 0:
             return h_i.new_zeros((0,))
-        z_i = self.W_h(h_i)
-        z_j = self.W_h(h_j)
-        z_t = self.W_k(t)
-        e_r = self.rel_emb.weight[int(rel_id)].view(1, -1).expand(z_i.size(0), -1)
+        z_a = self.W_h(h_i)
+        z_b = self.W_h(h_j)
+        z_t = t
+        e_r = self.rel_emb.weight[int(rel_id)].view(1, -1).expand(z_a.size(0), -1)
         feat = torch.cat(
-            [z_i, z_j, z_t, z_i * z_t, z_j * z_t, z_i * z_j, e_r], dim=-1
+            [z_a, z_b, z_t, z_a * z_t, z_b * z_t, z_a * z_b, e_r], dim=-1
         )
         logits = self._head(rel_id)(feat).squeeze(-1)
         return torch.sigmoid(logits)

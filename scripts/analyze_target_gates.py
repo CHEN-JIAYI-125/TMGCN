@@ -39,15 +39,15 @@ def _merge(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             nsum += n
             mins.append(float(block.get("min") or 0.0))
             maxs.append(float(block.get("max") or 0.0))
-            lt += float(block.get("frac_lt_0.1") or 0.0) * n
-            gt += float(block.get("frac_gt_0.9") or 0.0) * n
+            lt += float(block.get("frac_lt_0.2") or 0.0) * n
+            gt += float(block.get("frac_gt_0.8") or 0.0) * n
         acc[rel] = {
             "n": int(nsum),
             "mean": (wsum / nsum) if nsum else 0.0,
             "min": min(mins) if mins else 0.0,
             "max": max(maxs) if maxs else 0.0,
-            "frac_lt_0.1": (lt / nsum) if nsum else 0.0,
-            "frac_gt_0.9": (gt / nsum) if nsum else 0.0,
+            "frac_lt_0.2": (lt / nsum) if nsum else 0.0,
+            "frac_gt_0.8": (gt / nsum) if nsum else 0.0,
         }
     return {"n_graphs": len(rows), "relations": acc}
 

@@ -2,12 +2,9 @@
 # -*- coding: utf-8 -*-
 """wo_tsa GraphCSD + Target-Conditioned Multiplex Graph Construction.
 
-Inherits HeterogeneousStanceTracerV5RD. When ``use_target_graph`` is false
-the forward path is the parent (wo_tsa) path bit-for-bit.
-
-Target knowledge scores Speaker / Dialogue / Temporal / Reply connection
-strength. Relation-Aware Fusion, semantic residual, Qwen skip, type heads,
-contrastive learning, and the [h, x_sem] classifier are unchanged.
+Inherits HeterogeneousStanceTracerV5RD. ``use_target_graph=false`` restores
+the parent (wo_tsa) path. Target knowledge scores connection strength only;
+the classifier stays [h, x_sem]. No TSA / SCRF / Query Residual.
 """
 from __future__ import annotations
 
@@ -56,10 +53,16 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
             getattr(config, "target_graph_mode", "full") or "full"
         ).lower().strip()
         self.target_graph_hidden = int(getattr(config, "target_graph_hidden", 128) or 128)
+        self.target_graph_relation_dim = int(
+            getattr(config, "target_graph_relation_dim", 16) or 16
+        )
         self.target_graph_dropout = float(getattr(config, "target_graph_dropout", 0.1) or 0.0)
         self.target_graph_gate_bias = float(getattr(config, "target_graph_gate_bias", 2.0))
         self.target_graph_shared_scorer = bool(
             getattr(config, "target_graph_shared_scorer", True)
+        )
+        self.target_graph_share_layers = bool(
+            getattr(config, "target_graph_share_layers", True)
         )
         self.target_graph_hyper_mode = str(
             getattr(config, "target_graph_hyper_mode", "source") or "source"
@@ -68,8 +71,18 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
             getattr(config, "target_graph_knowledge", "full") or "full"
         ).lower().strip()
         self.target_graph_force_ones = bool(getattr(config, "target_graph_force_ones", False))
+        self.target_graph_force_zeros = bool(getattr(config, "target_graph_force_zeros", False))
         self.dump_target_gates = bool(getattr(config, "dump_target_gates", True))
-        self._gated_rels: Set[int] = _MODE_RELS.get(self.target_graph_mode, set())
+        rels = set(_MODE_RELS.get(self.target_graph_mode, set()))
+        if not bool(getattr(config, "target_graph_speaker", True)):
+            rels.discard(REL_SPEAKER)
+        if not bool(getattr(config, "target_graph_dialogue", True)):
+            rels.discard(REL_DIALOGUE)
+        if not bool(getattr(config, "target_graph_temporal", True)):
+            rels.discard(REL_TEMPORAL)
+        if not bool(getattr(config, "target_graph_reply", True)):
+            rels.discard(REL_REPLY)
+        self._gated_rels: Set[int] = rels
         if self.target_graph_mode in ("off", "none", "false"):
             self.use_target_graph = False
             self._gated_rels = set()
@@ -85,6 +98,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
             self.tg_scorer = TargetConditionedScorer(
                 hidden_size=self.hidden_size,
                 bottleneck=self.target_graph_hidden,
+                relation_dim=self.target_graph_relation_dim,
                 dropout=self.target_graph_dropout,
                 gate_bias=self.target_graph_gate_bias,
                 shared=self.target_graph_shared_scorer,
@@ -98,16 +112,28 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
     def _active_gate(self, rel_id: int) -> bool:
         return bool(self.use_target_graph) and rel_id in self._gated_rels
 
-    def _score_or_ones(
+    def _forced_gate(self, n: int, like: torch.Tensor) -> Optional[torch.Tensor]:
+        if n <= 0:
+            return like.new_zeros((0,))
+        if self.target_graph_force_zeros:
+            return like.new_zeros((n,))
+        if self.target_graph_force_ones:
+            return like.new_ones((n,))
+        return None
+
+    def _score(
         self,
         h_i: torch.Tensor,
         h_j: torch.Tensor,
         t: torch.Tensor,
         rel_id: int,
     ) -> torch.Tensor:
+        forced = self._forced_gate(h_i.size(0), h_i)
+        if forced is not None:
+            return forced
         if h_i.size(0) == 0:
             return h_i.new_zeros((0,))
-        if self.target_graph_force_ones or self.tg_scorer is None:
+        if self.tg_scorer is None:
             return h_i.new_ones((h_i.size(0),))
         return self.tg_scorer(h_i, h_j, t, rel_id)
 
@@ -137,11 +163,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
 
     def _assert_no_cross_target(self, edge_index: torch.Tensor, name: str) -> None:
         node_graph = self._tg_node_graph
-        if (
-            node_graph is None
-            or edge_index is None
-            or edge_index.numel() == 0
-        ):
+        if node_graph is None or edge_index is None or edge_index.numel() == 0:
             return
         src, dst = edge_index[0].long(), edge_index[1].long()
         if not torch.equal(node_graph[src], node_graph[dst]):
@@ -165,7 +187,6 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                 "temporal edge_weight length (%d) != edges (%d)"
                 % (int(weight.numel()), int(temporal_edge_index.size(1)))
             )
-        # Structure denominator = original in-degree, not sum of gates.
         return _weighted_rgcn_mean(conv, h, temporal_edge_index, weight)
 
     def _encode(
@@ -177,11 +198,17 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
         reply_candidate_edge_index: torch.Tensor,
         reply_edge_weight: Optional[torch.Tensor] = None,
     ):
-        if (
-            not self.use_target_graph
-            or self._tg_t_nodes is None
-            or self.target_graph_force_ones
-        ):
+        if not self.use_target_graph or self._tg_t_nodes is None:
+            return super()._encode(
+                x,
+                speaker_hyperedge_index,
+                dialogue_hyperedge_index,
+                temporal_edge_index,
+                reply_candidate_edge_index,
+                reply_edge_weight=reply_edge_weight,
+            )
+        # g=1 must restore the original operators (same weights, eval).
+        if self.target_graph_force_ones and not self.target_graph_force_zeros:
             return super()._encode(
                 x,
                 speaker_hyperedge_index,
@@ -200,6 +227,8 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
         last_gate = None
         last_i = self.num_layers - 1
         last_gates: Dict[str, Optional[torch.Tensor]] = {}
+        last_reply_p = reply_edge_weight
+        last_reply_w = None
 
         for i in range(self.num_layers):
             g_spk = g_dlg = g_temp = g_reply = None
@@ -210,7 +239,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                     hi, he, tt = incidence_inputs(
                         h, speaker_hyperedge_index, t_nodes, h_e
                     )
-                    g_spk = self._score_or_ones(hi, he, tt, REL_SPEAKER)
+                    g_spk = self._score(hi, he, tt, REL_SPEAKER)
                     attr = self._hyperedge_attr(h, speaker_hyperedge_index)
                     m_spk = hypergraph_conv_with_incidence(
                         self.speaker_convs[i],
@@ -235,7 +264,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                     hi, he, tt = incidence_inputs(
                         h, dialogue_hyperedge_index, t_nodes, h_e
                     )
-                    g_dlg = self._score_or_ones(hi, he, tt, REL_DIALOGUE)
+                    g_dlg = self._score(hi, he, tt, REL_DIALOGUE)
                     attr = self._hyperedge_attr(h, dialogue_hyperedge_index)
                     m_dlg = hypergraph_conv_with_incidence(
                         self.dialogue_convs[i],
@@ -256,7 +285,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
 
             if self._active_gate(REL_TEMPORAL) and temporal_edge_index.size(1) > 0:
                 hi, hj, tt = pairwise_edge_inputs(h, temporal_edge_index, t_nodes)
-                g_temp = self._score_or_ones(hi, hj, tt, REL_TEMPORAL)
+                g_temp = self._score(hi, hj, tt, REL_TEMPORAL)
                 m_temp = self._temporal_message(
                     i, h, temporal_edge_index, edge_weight=g_temp
                 )
@@ -267,7 +296,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                 hi, hj, tt = pairwise_edge_inputs(
                     h, reply_candidate_edge_index, t_nodes
                 )
-                g_reply = self._score_or_ones(hi, hj, tt, REL_REPLY)
+                g_reply = self._score(hi, hj, tt, REL_REPLY)
                 if reply_edge_weight is None:
                     w_reply = g_reply
                 else:
@@ -275,7 +304,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                         reply_edge_weight.to(device=h.device, dtype=g_reply.dtype).reshape(-1)
                         * g_reply
                     )
-                # Always structure-degree mean so sigmoid can zero a neighbor.
+                last_reply_w = w_reply
                 m_reply = _weighted_rgcn_mean(
                     self.reply_convs[i], h, reply_candidate_edge_index, w_reply
                 )
@@ -286,6 +315,7 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                     reply_candidate_edge_index,
                     reply_edge_weight=reply_edge_weight,
                 )
+                last_reply_w = reply_edge_weight
 
             fused, gate = self._fuse_messages(
                 i, h, [m_spk, m_dlg, m_temp, m_reply], active
@@ -298,12 +328,15 @@ class HeterogeneousStanceTracerV5TCMGC(HeterogeneousStanceTracerV5RD):
                     "dialogue": g_dlg,
                     "temporal": g_temp,
                     "reply": g_reply,
+                    "reply_p": last_reply_p,
+                    "reply_w": last_reply_w,
                 }
 
         self._tcmgc_last_gates = last_gates
-        self._tcmgc_gate_stats = {
-            k: gate_summary(k, v) for k, v in last_gates.items()
-        }
+        stats = {k: gate_summary(k, last_gates.get(k)) for k in ("speaker", "dialogue", "temporal", "reply")}
+        stats["reply_p"] = gate_summary("reply_p", last_reply_p)
+        stats["reply_w"] = gate_summary("reply_w", last_reply_w)
+        self._tcmgc_gate_stats = stats
         return h, m_spk, m_dlg, m_temp, m_reply, last_gate
 
     def forward(

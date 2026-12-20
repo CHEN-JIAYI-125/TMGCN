@@ -231,13 +231,20 @@ class GraphConfig:
     # Target-Conditioned Multiplex Graph Construction (TCMGC). Off = wo_tsa.
     use_target_graph: bool = field(default=False)
     target_graph_mode: str = field(default="full")
+    target_graph_speaker: bool = field(default=True)
+    target_graph_dialogue: bool = field(default=True)
+    target_graph_temporal: bool = field(default=True)
+    target_graph_reply: bool = field(default=True)
     target_graph_hidden: int = field(default=128)
+    target_graph_relation_dim: int = field(default=16)
     target_graph_dropout: float = field(default=0.1)
     target_graph_gate_bias: float = field(default=2.0)
     target_graph_shared_scorer: bool = field(default=True)
+    target_graph_share_layers: bool = field(default=True)
     target_graph_hyper_mode: str = field(default="source")
     target_graph_knowledge: str = field(default="full")
     target_graph_force_ones: bool = field(default=False)
+    target_graph_force_zeros: bool = field(default=False)
     dump_target_gates: bool = field(default=True)
 
     def to_json_string(self, *args, **kwargs):
@@ -257,12 +264,18 @@ def build_model(cfg: GraphConfig):
         from models.model_graph_5_2_tcmgc import HeterogeneousStanceTracerV5TCMGC
 
         logger.info(
-            "use_target_graph=true | mode=%s hyper_mode=%s knowledge=%s force_ones=%s bottleneck=%d",
+            "use_target_graph=true | mode=%s rels=spk/dlg/tmp/rpl=%s/%s/%s/%s "
+            "hyper_mode=%s knowledge=%s rel_dim=%d bottleneck=%d force_ones=%s",
             getattr(cfg, "target_graph_mode", "full"),
+            bool(getattr(cfg, "target_graph_speaker", True)),
+            bool(getattr(cfg, "target_graph_dialogue", True)),
+            bool(getattr(cfg, "target_graph_temporal", True)),
+            bool(getattr(cfg, "target_graph_reply", True)),
             getattr(cfg, "target_graph_hyper_mode", "source"),
             getattr(cfg, "target_graph_knowledge", "full"),
-            bool(getattr(cfg, "target_graph_force_ones", False)),
+            int(getattr(cfg, "target_graph_relation_dim", 16) or 16),
             int(getattr(cfg, "target_graph_hidden", 128) or 128),
+            bool(getattr(cfg, "target_graph_force_ones", False)),
         )
         return HeterogeneousStanceTracerV5TCMGC(cfg)
     if mode == "scrf":
@@ -674,6 +687,42 @@ def predict_and_evaluate(
                     }
                 )
 
+    if tcmgc_stat_rows:
+        parts = []
+        for rel in ("speaker", "dialogue", "temporal", "reply", "reply_p", "reply_w"):
+            nsum = wsum = 0.0
+            lt = gt = 0.0
+            mins, maxs = [], []
+            for row in tcmgc_stat_rows:
+                block = row.get(rel) or {}
+                n = float(block.get("n") or 0)
+                if n <= 0:
+                    continue
+                wsum += float(block.get("mean") or 0.0) * n
+                nsum += n
+                lt += float(block.get("frac_lt_0.2") or 0.0) * n
+                gt += float(block.get("frac_gt_0.8") or 0.0) * n
+                mins.append(float(block.get("min") or 0.0))
+                maxs.append(float(block.get("max") or 0.0))
+            if nsum <= 0:
+                continue
+            parts.append(
+                "%s mean=%.3f std=- min=%.3f max=%.3f lt0.2=%.3f gt0.8=%.3f n=%d"
+                % (
+                    rel,
+                    wsum / nsum,
+                    min(mins) if mins else 0.0,
+                    max(maxs) if maxs else 0.0,
+                    lt / nsum,
+                    gt / nsum,
+                    int(nsum),
+                )
+            )
+        if parts:
+            line = "%s TCMGC gates | %s" % (prefix.upper(), " | ".join(parts))
+            print(line, flush=True)
+            logger.info(line)
+
     if pred_path is not None and tcmgc_stat_rows:
         os.makedirs(os.path.dirname(pred_path), exist_ok=True)
         gate_path = str(
@@ -815,6 +864,22 @@ def main():
         len(dev_dataset),
         len(test_dataset),
     )
+    if bool(getattr(cfg, "use_target_graph", False)) or float(getattr(cfg, "opp_lambda", 0.0) or 0.0) > 0:
+        from datasets.claim_noun import summarize_opp_labels
+
+        opp_sum = summarize_opp_labels(getattr(train_dataset, "graphs", []))
+        logger.info("opp_y coverage (train, unchanged): %s", json.dumps(opp_sum, ensure_ascii=False))
+        print(
+            "opp_y | valid=%s / nodes=%s (%.2f%%) | claim_related_equals_self=%s | opp_on_self=%s"
+            % (
+                opp_sum.get("n_valid_opp_y"),
+                opp_sum.get("n_nodes"),
+                opp_sum.get("pct_nodes_with_opp_y"),
+                opp_sum.get("n_claim_graphs_related_equals_self"),
+                opp_sum.get("n_opp_y_on_self_related"),
+            ),
+            flush=True,
+        )
 
     feature_dims = {ds.embedding_store.dim for ds in (train_dataset, dev_dataset, test_dataset)}
     if len(feature_dims) != 1:

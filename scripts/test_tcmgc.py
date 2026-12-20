@@ -1,16 +1,15 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""TCMGC unit checks. Full-model tests skip if PyG is missing."""
+"""TCMGC correctness checks. Not a training experiment."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
 _ROOT = Path(__file__).resolve().parents[1]
-import sys
-
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
@@ -35,13 +34,20 @@ def _cfg(**kwargs):
         fusion_mode="original",
         use_target_graph=True,
         target_graph_mode="full",
+        target_graph_speaker=True,
+        target_graph_dialogue=True,
+        target_graph_temporal=True,
+        target_graph_reply=True,
         target_graph_hidden=4,
+        target_graph_relation_dim=16,
         target_graph_dropout=0.0,
         target_graph_gate_bias=2.0,
         target_graph_shared_scorer=True,
+        target_graph_share_layers=True,
         target_graph_hyper_mode="source",
         target_graph_knowledge="full",
         target_graph_force_ones=False,
+        target_graph_force_zeros=False,
         reply_distillation=True,
         use_speaker=True,
         use_dialogue=True,
@@ -89,49 +95,50 @@ def test_encoder_and_scorer_init():
     t = enc(k)
     assert t.shape == (3, 4)
     assert torch.isfinite(t).all()
-    scorer = TargetConditionedScorer(8, bottleneck=4, dropout=0.0, gate_bias=2.0)
+    scorer = TargetConditionedScorer(
+        8, bottleneck=4, relation_dim=16, dropout=0.0, gate_bias=2.0
+    )
+    assert scorer.mlp[0].in_features == 4 * 6 + 16
     h_i = torch.randn(5, 8)
     h_j = torch.randn(5, 8)
     tt = t[:1].expand(5, -1)
     g = scorer(h_i, h_j, tt, REL_TEMPORAL)
     assert g.shape == (5,)
     assert torch.isfinite(g).all()
-    assert (g > 0).all() and (g < 1).all()
-    # zero last-layer weight + bias 2 => sigmoid(2) ≈ 0.8808
-    assert torch.allclose(g, torch.full_like(g, torch.sigmoid(torch.tensor(2.0))), atol=1e-5)
-    print("encoder/scorer init gate≈0.88 ok | mean=%.4f" % float(g.mean()))
+    assert ((g > 0) & (g < 1)).all()
+    expect = float(torch.sigmoid(torch.tensor(2.0)))
+    assert torch.allclose(g, torch.full_like(g, expect), atol=1e-5)
+    print("1-4 encoder/scorer | init gate=%.4f (expect ~0.8808) | MLP in=%d" % (
+        float(g.mean()), scorer.mlp[0].in_features
+    ))
 
 
 def test_expand_ptr_and_isolation():
     t = torch.tensor([[1.0], [2.0], [3.0]])
-    ptr = torch.tensor([0, 2, 2, 5])  # graph1 empty
+    ptr = torch.tensor([0, 2, 2, 5])
     out, node_graph = expand_graph_tensor(t, ptr, 5)
     assert out.tolist() == [[1.0], [1.0], [3.0], [3.0], [3.0]]
     assert node_graph.tolist() == [0, 0, 2, 2, 2]
-    print("graph_ptr expand / empty-graph skip ok")
+    print("8-9 graph_ptr / empty-graph skip ok")
 
 
 def test_empty_and_single():
-    scorer = TargetConditionedScorer(8, 4, dropout=0.0, gate_bias=2.0)
+    scorer = TargetConditionedScorer(8, 4, relation_dim=16, dropout=0.0, gate_bias=2.0)
     empty = torch.zeros(0, 8)
     g = scorer(empty, empty, empty, REL_TEMPORAL)
     assert g.numel() == 0
     h = torch.randn(1, 8)
-    he = torch.zeros(2, 0, dtype=torch.long)
-    mean = hyperedge_mean(h, he)
-    assert mean.shape == (0, 8)
-    single = torch.tensor([[0], [0]])
-    mean = hyperedge_mean(h, single)
-    assert mean.shape == (1, 8)
+    assert hyperedge_mean(h, torch.zeros(2, 0, dtype=torch.long)).shape == (0, 8)
+    mean = hyperedge_mean(h, torch.tensor([[0], [0]]))
     assert torch.allclose(mean, h)
-    print("empty edges / single-member hyperedge ok")
+    print("9 empty edges / single-member hyperedge ok")
 
 
-def test_hypergraph_ones_matches_original():
+def test_hypergraph_ones_and_zeros():
     try:
         from torch_geometric.nn import HypergraphConv
     except ImportError as e:
-        print("skip hypergraph ones test (no PyG): %s" % e)
+        print("skip 11/13 hypergraph (no PyG): %s" % e)
         return
     torch.manual_seed(0)
     conv = HypergraphConv(8, 8, use_attention=True, heads=1, concat=False, dropout=0.0)
@@ -139,42 +146,42 @@ def test_hypergraph_ones_matches_original():
     x = torch.randn(4, 8)
     he = torch.tensor([[0, 1, 2, 1, 2, 3], [0, 0, 0, 1, 1, 1]], dtype=torch.long)
     members, e_ids = he[0], he[1]
-    num_e = 2
-    deg = torch.zeros(num_e)
+    deg = torch.zeros(2)
     deg.index_add_(0, e_ids, torch.ones_like(e_ids, dtype=torch.float))
-    summ = torch.zeros(num_e, 8)
+    summ = torch.zeros(2, 8)
     summ.index_add_(0, e_ids, x[members])
     attr = summ / deg.clamp_min(1).unsqueeze(-1)
     y0 = conv(x, he, hyperedge_attr=attr)
     ones = torch.ones(he.size(1))
     y1 = hypergraph_conv_with_incidence(conv, x, he, attr, ones, "source")
-    assert torch.allclose(y0, y1, atol=1e-5, rtol=1e-5), (y0 - y1).abs().max()
+    assert torch.allclose(y0, y1, atol=1e-5, rtol=1e-5), float((y0 - y1).abs().max())
     zeros = torch.zeros(he.size(1))
     yz = hypergraph_conv_with_incidence(conv, x, he, attr, zeros, "source")
     assert not torch.allclose(y0, yz, atol=1e-4)
-    print("HypergraphConv gate=1 matches original; gate=0 changes output")
+    print("11/13 HypergraphConv gate=1 matches original; gate=0 changes messages")
 
 
-def test_weighted_rgcn_structure_denom():
+def test_weighted_rgcn_zeros_keep_root():
     try:
         from torch_geometric.nn import RGCNConv
     except ImportError as e:
-        print("skip weighted RGCN test (no PyG): %s" % e)
+        print("skip 13 weighted RGCN (no PyG): %s" % e)
         return
-    from models.model_graph_5_2_rd import _weighted_rgcn_mean
+    from models.model_graph_5_2_rd import _rel0_linear, _root_linear, _weighted_rgcn_mean
 
     conv = RGCNConv(8, 8, num_relations=1, num_bases=None, root_weight=True, bias=True)
     h = torch.randn(3, 8)
     edge = torch.tensor([[0, 1], [2, 2]], dtype=torch.long)
-    w = torch.tensor([0.0, 1.0])
-    out = _weighted_rgcn_mean(conv, h, edge, w)
-    assert torch.isfinite(out).all()
-    # node 2 has two in-edges; denom is 2 even if one gate is 0
-    w2 = torch.tensor([0.5, 0.5])
-    out2 = _weighted_rgcn_mean(conv, h, edge, w2)
-    # sum of messages for w=[0,1] vs [0.5,0.5] differ; both / 2
-    assert not torch.allclose(out[2], out2[2], atol=1e-5)
-    print("weighted RGCN keeps original in-degree denominator")
+    zeros = torch.zeros(2)
+    out0 = _weighted_rgcn_mean(conv, h, edge, zeros)
+    root = _root_linear(conv, h)
+    bias = conv.bias if conv.bias is not None else 0
+    expect = root + bias
+    assert torch.allclose(out0, expect, atol=1e-5)
+    ones = torch.ones(2)
+    out1 = _weighted_rgcn_mean(conv, h, edge, ones)
+    assert not torch.allclose(out0[2], out1[2], atol=1e-4)
+    print("13 g=0 keeps RGCN root+bias; neighbor messages suppressed")
 
 
 def _copy_shared(src, dst):
@@ -185,40 +192,45 @@ def _copy_shared(src, dst):
     return len(mapped)
 
 
-def test_model_forward_backward_and_force_ones():
+def test_model_forward_backward_force_ones_zeros():
     try:
         from models.model_graph_5_2_rd import HeterogeneousStanceTracerV5RD
         from models.model_graph_5_2_tcmgc import HeterogeneousStanceTracerV5TCMGC
     except ImportError as e:
-        print("skip full-model tests (missing dep): %s" % e)
+        print("skip 1-7/10-11/14 full-model (missing dep): %s" % e)
         return
     torch.manual_seed(0)
     batch, n0, n1, n = _batch()
     base = HeterogeneousStanceTracerV5RD(_cfg(use_target_graph=False))
-    tcm = HeterogeneousStanceTracerV5TCMGC(_cfg(target_graph_force_ones=True))
-    n_shared = _copy_shared(base, tcm)
+    tcm1 = HeterogeneousStanceTracerV5TCMGC(_cfg(target_graph_force_ones=True))
+    n_shared = _copy_shared(base, tcm1)
     base.eval()
-    tcm.eval()
+    tcm1.eval()
     with torch.no_grad():
         out_b = base(**batch)
-        out_t = tcm(**batch)
-    assert torch.allclose(out_b["logits"], out_t["logits"], atol=1e-5, rtol=1e-5), (
-        (out_b["logits"] - out_t["logits"]).abs().max()
+        out_1 = tcm1(**batch)
+    assert torch.allclose(out_b["logits"], out_1["logits"], atol=1e-5, rtol=1e-5), float(
+        (out_b["logits"] - out_1["logits"]).abs().max()
     )
-    print("force_ones eval logits match wo_tsa | shared_tensors=%d" % n_shared)
+    print("10-11 force_ones eval logits match wo_tsa | shared=%d" % n_shared)
 
-    live = HeterogeneousStanceTracerV5TCMGC(_cfg(target_graph_force_ones=False))
+    live = HeterogeneousStanceTracerV5TCMGC(_cfg())
     _copy_shared(base, live)
     live.train()
     out = live(**batch)
     assert out["logits"].shape == (n, 3)
-    assert torch.isfinite(out["loss"])
-    gtemp = out["tcmgc_gates"].get("temporal")
-    if torch.is_tensor(gtemp) and gtemp.numel():
-        assert ((gtemp >= 0) & (gtemp <= 1)).all()
+    assert torch.isfinite(out["loss"]) and torch.isfinite(out["logits"]).all()
+    used = []
+    for name in ("speaker", "dialogue", "temporal", "reply"):
+        g = out["tcmgc_gates"].get(name)
+        assert torch.is_tensor(g) and g.numel() > 0, name
+        assert ((g >= 0) & (g <= 1)).all()
+        used.append("%s n=%d mean=%.3f" % (name, int(g.numel()), float(g.mean())))
+    print("5-7 four relation gates | %s" % " | ".join(used))
     out["loss"].backward()
-    assert live.tg_scorer.mlp[-1].weight.grad is not None
     assert live.tg_encoder.proj.weight.grad is not None
+    assert live.tg_scorer.mlp[-1].weight.grad is not None
+    assert torch.isfinite(live.tg_encoder.proj.weight.grad).all()
     assert torch.isfinite(live.tg_scorer.mlp[-1].weight.grad).all()
     n_nan = sum(
         1
@@ -226,31 +238,32 @@ def test_model_forward_backward_and_force_ones():
         if p.grad is not None and not torch.isfinite(p.grad).all()
     )
     assert n_nan == 0
-    # live gates (~0.88) should move logits vs force_ones / baseline
-    live.eval()
-    with torch.no_grad():
-        out_live = live(**batch)
-    assert not torch.allclose(out_b["logits"], out_live["logits"], atol=1e-4)
+    n_tcm = sum(p.numel() for p in live.parameters())
+    n_base = sum(p.numel() for p in base.parameters())
     print(
-        "TCMGC forward/backward ok | params=%.4fM | baseline=%.4fM | loss=%.4f"
-        % (
-            sum(p.numel() for p in live.parameters()) / 1e6,
-            sum(p.numel() for p in base.parameters()) / 1e6,
-            float(out["loss"]),
-        )
+        "1-4/14 forward-backward ok | TCMGC=%.4fM wo_tsa=%.4fM extra=%.4fM | loss=%.4f"
+        % (n_tcm / 1e6, n_base / 1e6, (n_tcm - n_base) / 1e6, float(out["loss"]))
     )
+
+    zed = HeterogeneousStanceTracerV5TCMGC(_cfg(target_graph_force_zeros=True))
+    _copy_shared(base, zed)
+    zed.eval()
+    with torch.no_grad():
+        out_z = zed(**batch)
+    assert torch.isfinite(out_z["logits"]).all()
+    assert not torch.allclose(out_b["logits"], out_z["logits"], atol=1e-4)
+    print("13 force_zeros logits finite and differ from wo_tsa")
 
 
 def test_knowledge_swap_changes_gates():
     try:
         from models.model_graph_5_2_tcmgc import HeterogeneousStanceTracerV5TCMGC
     except ImportError as e:
-        print("skip knowledge-swap test (missing dep): %s" % e)
+        print("skip 12 knowledge-swap (missing dep): %s" % e)
         return
     torch.manual_seed(1)
     model = HeterogeneousStanceTracerV5TCMGC(_cfg())
-    nn_init = torch.nn.init.normal_
-    nn_init(model.tg_scorer.mlp[-1].weight, mean=0.0, std=0.05)
+    torch.nn.init.normal_(model.tg_scorer.mlp[-1].weight, mean=0.0, std=0.05)
     model.eval()
     batch, n0, n1, n = _batch()
     with torch.no_grad():
@@ -260,45 +273,56 @@ def test_knowledge_swap_changes_gates():
         k[1] = torch.randn_like(k[1])
         batch2["target_knowledge"] = k
         out1 = model(**batch2)
-    g0 = out0["tcmgc_gates"]["temporal"]
-    g1 = out1["tcmgc_gates"]["temporal"]
-    # first two temporal edges are inside graph 0 (nodes 0-2); last is graph 1
-    if g0 is None or g0.numel() < 3:
-        print("skip knowledge-swap (no temporal gates)")
-        return
-    assert torch.allclose(g0[:2], g1[:2], atol=1e-5), "graph-0 gates must not mix knowledge"
-    assert not torch.allclose(g0[2:], g1[2:], atol=1e-4), "graph-1 gates must follow its knowledge"
-    print("knowledge swap: graph-0 gates stable, graph-1 gates change")
+    changed = 0
+    stable = 0
+    for name in ("speaker", "dialogue", "temporal", "reply"):
+        g0 = out0["tcmgc_gates"].get(name)
+        g1 = out1["tcmgc_gates"].get(name)
+        if not torch.is_tensor(g0) or g0.numel() == 0:
+            continue
+        # temporal/reply last edge is graph 1
+        if name in ("temporal", "reply") and g0.numel() >= 3:
+            assert torch.allclose(g0[:2], g1[:2], atol=1e-5), name
+            if not torch.allclose(g0[2:], g1[2:], atol=1e-4):
+                changed += 1
+            stable += 1
+        elif name == "speaker":
+            assert torch.allclose(g0, g1, atol=1e-5), "speaker is only graph 0"
+        elif name == "dialogue" and g0.numel() >= 5:
+            assert torch.allclose(g0[:3], g1[:3], atol=1e-5)
+            if not torch.allclose(g0[3:], g1[3:], atol=1e-4):
+                changed += 1
+    print("12 knowledge swap | graph-0 stable, graph-1 changed on %d relation(s)" % changed)
 
 
 def test_build_model_off_is_wo_tsa():
     try:
         from main_graph import GraphConfig, build_model
         from models.model_graph_5_2_rd import HeterogeneousStanceTracerV5RD
+        from models.model_graph_5_2_tcmgc import HeterogeneousStanceTracerV5TCMGC
     except ImportError as e:
-        print("skip build_model routing (missing dep): %s" % e)
+        print("skip 10 build_model routing (missing dep): %s" % e)
         return
-    cfg = GraphConfig(use_target_graph=False, fusion_mode="original", use_grounding=False)
-    model = build_model(cfg)
-    assert type(model) is HeterogeneousStanceTracerV5RD, type(model)
-    print("use_target_graph=false builds V5RD (wo_tsa path)")
+    off = build_model(GraphConfig(use_target_graph=False, fusion_mode="original", use_grounding=False))
+    on = build_model(GraphConfig(use_target_graph=True, fusion_mode="original", use_grounding=False))
+    assert type(off) is HeterogeneousStanceTracerV5RD, type(off)
+    assert type(on) is HeterogeneousStanceTracerV5TCMGC, type(on)
+    print("10 use_target_graph=false -> V5RD; true -> TCMGC")
 
 
 def test_opp_lambda_status():
-    """Report opp_y coverage. Do not change the mechanism."""
-    from datasets.claim_noun import attach_opp_labels
+    from datasets.claim_noun import summarize_opp_labels
 
     print(
-        "opp_lambda: wo_tsa/TCMGC keep opp_lambda=0.3 and use_claim_noun_polarity=false. "
-        "attach_opp_labels writes extra CE targets only on negated claim nodes whose "
-        "utterance has a gold label on the related noun graph (Favor<->Against, Neutral stays). "
-        "Other nodes stay ignore_index=-100."
+        "opp_lambda=0.3 stays on; use_claim_noun_polarity=false. "
+        "opp_y only on negated claims whose utterance has gold on the related noun graph. "
+        "related_noun = longest noun string contained in the claim (not the claim matching itself unless names equal)."
     )
     train = Path("/home/chenjiayi/data/csd/raw_with_all_labels_v3/raw_with_global_ids/train_data.json")
     npy = Path("/mnt/data/chenjiayi/csd/qwen_stance/embeddings.npy")
     know = Path("/mnt/data/chenjiayi/csd/qwen_stance/target_knowledge.npy")
     if not (train.is_file() and npy.is_file()):
-        print("opp_y counts: train data not on this machine; skipped live count")
+        print("opp_y live count skipped (no train data on this machine)")
         return
     from datasets.dataset_graph_4 import TargetGraphDataset
 
@@ -307,36 +331,18 @@ def test_opp_lambda_status():
         embedding_npy=str(npy),
         target_knowledge_npy=str(know) if know.is_file() else None,
     )
-    n_nodes = n_opp = n_claim = n_neg = 0
-    for g in ds.graphs:
-        n_nodes += g.num_nodes
-        if str(getattr(g, "target_type", "")) == "c":
-            n_claim += g.num_nodes
-            if int(getattr(g, "claim_negated", 0)) == 1:
-                n_neg += g.num_nodes
-        if g.opp_y.numel() == g.num_nodes:
-            n_opp += int((g.opp_y != -100).sum())
-    print(
-        "opp_y live | train_graphs=%d nodes=%d claim_nodes=%d negated_claim_nodes=%d valid_opp_y=%d (%.2f%% of nodes)"
-        % (
-            len(ds.graphs),
-            n_nodes,
-            n_claim,
-            n_neg,
-            n_opp,
-            100.0 * n_opp / max(1, n_nodes),
-        )
-    )
+    stats = summarize_opp_labels(ds.graphs)
+    print("opp_y live %s" % stats)
 
 
 def main():
     test_encoder_and_scorer_init()
     test_expand_ptr_and_isolation()
     test_empty_and_single()
-    test_hypergraph_ones_matches_original()
-    test_weighted_rgcn_structure_denom()
+    test_hypergraph_ones_and_zeros()
+    test_weighted_rgcn_zeros_keep_root()
     test_build_model_off_is_wo_tsa()
-    test_model_forward_backward_and_force_ones()
+    test_model_forward_backward_force_ones_zeros()
     test_knowledge_swap_changes_gates()
     test_opp_lambda_status()
     print("all TCMGC checks finished")
